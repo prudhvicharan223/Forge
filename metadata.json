@@ -1,0 +1,6 @@
+{
+  "name": "AI Chatbot",
+  "description": "A smart and beautiful AI Assistant chatbot powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
