@@ -104,8 +104,8 @@ jobs:
               Fail-Smoke "Forge.exe server did not answer on /api/state within 30 seconds. stdout: $outText stderr: $errText"
             }
 
-            $home = Invoke-WebRequest -Uri "http://127.0.0.1:8799/" -UseBasicParsing -TimeoutSec 5
-            if ($home.Content -notmatch "Forge") { Fail-Smoke "Forge.exe did not serve the web UI." }
+            $homePage = Invoke-WebRequest -Uri "http://127.0.0.1:8799/" -UseBasicParsing -TimeoutSec 5
+            if ($homePage.Content -notmatch "Forge") { Fail-Smoke "Forge.exe did not serve the web UI." }
             $js = Invoke-WebRequest -Uri "http://127.0.0.1:8799/app.js" -UseBasicParsing -TimeoutSec 5
             if ($js.Content -notmatch "handleEvent") { Fail-Smoke "Forge.exe did not serve app.js." }
 
