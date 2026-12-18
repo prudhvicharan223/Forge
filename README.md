@@ -4,18 +4,18 @@ Forge is a coding agent that understands a task, inspects the project, plans, wr
 
 It needs only **Python 3.9+ and the standard library**. There is nothing to install: no pip packages, no Node build step. The web UI is plain HTML, CSS, and JavaScript.
 
-- **Website:** https://prudhvicharan223.github.io/Android-application-/
-- **All releases:** https://github.com/prudhvicharan223/Android-application-/releases
+- **Website:** https://prudhvicharan223.github.io/Forge/
+- **All releases:** https://github.com/prudhvicharan223/Forge/releases
 
 ## Download for Windows
 
-[**Download Forge-Windows.exe**](https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.exe) — one file, Python is bundled, no install step.
+[**Download Forge-Windows.exe**](https://github.com/prudhvicharan223/Forge/releases/latest/download/Forge-Windows.exe) — one file, Python is bundled, no install step.
 
 1. Put `Forge.exe` in your project folder. Or run it from a terminal with `Forge.exe --cwd C:\path\to\project`.
 2. Double-click `Forge.exe`. A console window opens and the workspace opens at http://127.0.0.1:8765. Keep the console window open while you use Forge.
 3. Put your provider key in `.env` next to `Forge.exe` or in the project folder, or use Ollama. Then describe the task.
 
-Other Windows files on the [Releases](https://github.com/prudhvicharan223/Android-application-/releases) page:
+Other Windows files on the [Releases](https://github.com/prudhvicharan223/Forge/releases) page:
 
 | File | What it is |
 |---|---|

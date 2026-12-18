@@ -83,7 +83,7 @@ WINDOWS NOTES
       Forge.exe --serve --open --port 8790
 - Forge.exe is built from this repository by GitHub Actions on every release.
   Check SHA256SUMS.txt in the release assets to verify your download.
-- Forge lives at: https://github.com/prudhvicharan223/Android-application-
+- Forge lives at: https://github.com/prudhvicharan223/Forge
 
 SAFETY
 ------------------------------------------------------------------------------

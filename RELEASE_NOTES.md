@@ -11,7 +11,7 @@ The first public release of Forge: an autonomous AI coding agent that runs in yo
 | `Forge-Windows-Portable.zip` | Windows with Python 3.9+ | Source files and `Start-Forge.bat`. No exe inside. |
 | `SHA256SUMS.txt` | Everyone | SHA-256 checksums for the three files above. |
 
-Direct link to the exe: https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.exe
+Direct link to the exe: https://github.com/prudhvicharan223/Forge/releases/latest/download/Forge-Windows.exe
 
 No API key is included. Forge reads keys from environment variables or a `.env` file on your machine.
 
@@ -34,7 +34,7 @@ No API key is included. Forge reads keys from environment variables or a `.env` 
 ## Also available for macOS and Linux
 
 ```bash
-git clone https://github.com/prudhvicharan223/Android-application-.git forge
+git clone https://github.com/prudhvicharan223/Forge.git forge
 cd forge
 python3 agent.py --serve --open
 ```
