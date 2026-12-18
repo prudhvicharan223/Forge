@@ -154,13 +154,19 @@ jobs:
           }
           $lines | Set-Content "release\SHA256SUMS.txt" -Encoding ascii
 
+          # The two folders were only staging areas. Keep the artifact to the four downloads.
+          Remove-Item -Recurse -Force "release\bundle", "release\portable"
           Get-ChildItem release -File | Select-Object Name, Length
 
       - name: Upload build files
         uses: actions/upload-artifact@v7
         with:
           name: windows-build
-          path: release/*
+          path: |
+            release/Forge-Windows.exe
+            release/Forge-Windows.zip
+            release/Forge-Windows-Portable.zip
+            release/SHA256SUMS.txt
           if-no-files-found: error
 
   publish:
@@ -184,10 +190,22 @@ jobs:
           TAG="v$(tr -d '[:space:]' < VERSION)"
           echo "Publishing $TAG from $GITHUB_SHA"
           ls -lh assets
+          ASSETS=(
+            assets/Forge-Windows.exe
+            assets/Forge-Windows.zip
+            assets/Forge-Windows-Portable.zip
+            assets/SHA256SUMS.txt
+          )
+          for file in "${ASSETS[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "::error title=Release assets::Missing $file. Found: $(find assets -maxdepth 2 -type f | sort | tr '\n' ' ')"
+              exit 1
+            fi
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" assets/* \
+            gh release create "$TAG" "${ASSETS[@]}" \
               --target "$GITHUB_SHA" \
               --title "Forge $TAG" \
               --notes-file RELEASE_NOTES.md \
