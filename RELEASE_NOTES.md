@@ -41,4 +41,4 @@ python3 agent.py --serve --open
 
 ## Checks
 
-The release build runs the 58-test suite on Linux, builds `Forge.exe` on Windows with PyInstaller, and smoke-tests the exe: `--version`, `/api/state`, the web UI, and the static app files.
+The release build runs the 59-test suite on Linux, builds `Forge.exe` on Windows with PyInstaller, and smoke-tests the exe: `--version`, `/api/state`, the web UI, and the static app files.

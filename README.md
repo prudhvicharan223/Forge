@@ -185,7 +185,7 @@ Every task reports steps, model calls, tool calls, tool errors, input and output
 python3 -m unittest discover -s tests -t .
 ```
 
-The suite has 58 tests. It uses a local mock of all four model APIs (real wire formats, streaming and non-streaming) to test providers, retries, tools, safeguards, code indexing, memory, the end-to-end agent loop with self-repair, the team pipeline, the web server API, and the release and landing page files. No network or API key is needed.
+The suite has 59 tests. It uses a local mock of all four model APIs (real wire formats, streaming and non-streaming) to test providers, retries, tools, safeguards, code indexing, memory, the end-to-end agent loop with self-repair, the team pipeline, the web server API, and the release and landing page files. No network or API key is needed.
 
 ## Project layout
 

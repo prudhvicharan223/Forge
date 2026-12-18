@@ -6,13 +6,54 @@ and compresses history when it grows too large.
 """
 
 import json
-import resource
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None
+
 import providers
 import tools as toolkit
+
+
+def max_rss_mb():
+    """Peak memory in MB. Uses resource on POSIX and psapi on Windows."""
+    if resource is not None:
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            kernel32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+            handle = kernel32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return round(counters.PeakWorkingSetSize / (1024.0 * 1024.0), 1)
+        except Exception:
+            pass
+    return 0.0
 
 BASE_RULES = """You are an autonomous coding agent working inside a software project.
 
@@ -113,7 +154,7 @@ class Stats:
             "latency_ms": int(elapsed * 1000),
             "llm_ms": int(self.llm_ms),
             "tool_ms": int(self.tool_ms),
-            "max_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1),
+            "max_rss_mb": max_rss_mb(),
             "cache": providers.CACHE.stats(),
         }
 
