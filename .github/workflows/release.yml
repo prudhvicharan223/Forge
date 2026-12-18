@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "RELEASE_NOTES.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compile check
+        run: python -m compileall -q agent.py providers.py tools.py codebase.py memory.py engine.py orchestrator.py server.py version.py tests
+
+      - name: Check web JavaScript syntax
+        run: node --check web/app.js
+
+      - name: Run test suite
+        run: python -m unittest discover -s tests -t . -v
+
+  windows:
+    name: Build Windows download
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: python -m pip install --disable-pip-version-check "pyinstaller==6.22.3"
+
+      - name: Build Forge.exe
+        run: python -m PyInstaller --noconfirm --clean packaging/Forge.spec
+
+      - name: Smoke test Forge.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $PWD "dist\Forge.exe"
+          if (-not (Test-Path $exe)) { throw "Forge.exe was not built." }
+
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "Forge.exe --version failed with exit code $LASTEXITCODE." }
+
+          $p = Start-Process -FilePath $exe -ArgumentList @("--serve", "--host", "127.0.0.1", "--port", "8799") -PassThru -WindowStyle Hidden
+          try {
+            $state = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $candidate = Invoke-RestMethod -Uri "http://127.0.0.1:8799/api/state" -TimeoutSec 3
+                if ($candidate.version -and $candidate.tool_count -ge 20) { $state = $candidate; break }
+              } catch { }
+            }
+            if (-not $state) { throw "Forge.exe server did not answer on /api/state." }
+
+            $home = Invoke-WebRequest -Uri "http://127.0.0.1:8799/" -UseBasicParsing -TimeoutSec 5
+            if ($home.Content -notmatch "Forge") { throw "Forge.exe did not serve the web UI." }
+            $js = Invoke-WebRequest -Uri "http://127.0.0.1:8799/app.js" -UseBasicParsing -TimeoutSec 5
+            if ($js.Content -notmatch "handleEvent") { throw "Forge.exe did not serve app.js." }
+
+            Write-Host "Smoke test passed: Forge $($state.version), $($state.tool_count) tools, web UI served from the exe."
+          } finally {
+            if ($p -and -not $p.HasExited) { taskkill /PID $p.Id /T /F | Out-Null }
+          }
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item "dist\Forge.exe" "release\Forge-Windows.exe"
+
+          # Zip with the exe, env template, and readme.
+          $bundle = "release\bundle"
+          New-Item -ItemType Directory -Force -Path $bundle | Out-Null
+          Copy-Item "release\Forge-Windows.exe" "$bundle\Forge.exe"
+          Copy-Item ".env.example" "$bundle\.env.example"
+          Copy-Item "packaging\windows\README-Windows.txt" "$bundle\README-Windows.txt"
+          Compress-Archive -Path "$bundle\*" -DestinationPath "release\Forge-Windows.zip" -Force
+
+          # Portable zip from source for users who already have Python.
+          $portable = "release\portable\Forge-Windows-Portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item "agent.py", "providers.py", "tools.py", "codebase.py", "memory.py", "engine.py", "orchestrator.py", "server.py", "version.py", "VERSION", ".env.example" $portable
+          Copy-Item "web" "$portable\web" -Recurse
+          Copy-Item "packaging\windows\Start-Forge.bat" "$portable\Start-Forge.bat"
+          Copy-Item "packaging\windows\README-Windows.txt" "$portable\README-Windows.txt"
+          Compress-Archive -Path "$portable\*" -DestinationPath "release\Forge-Windows-Portable.zip" -Force
+
+          # Checksums for the three downloads.
+          $lines = @()
+          foreach ($name in @("Forge-Windows.exe", "Forge-Windows.zip", "Forge-Windows-Portable.zip")) {
+            $hash = (Get-FileHash (Join-Path "release" $name) -Algorithm SHA256).Hash.ToLower()
+            $lines += "$hash  $name"
+          }
+          $lines | Set-Content "release\SHA256SUMS.txt" -Encoding ascii
+
+          Get-ChildItem release -File | Select-Object Name, Length
+
+      - name: Upload build files
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-build
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-build
+          path: assets
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v$(tr -d '[:space:]' < VERSION)"
+          echo "Publishing $TAG from $GITHUB_SHA"
+          ls -lh assets
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* \
+              --target "$GITHUB_SHA" \
+              --title "Forge $TAG" \
+              --notes-file RELEASE_NOTES.md \
+              --latest
+          fi
+          gh release view "$TAG" --json url,name,assets

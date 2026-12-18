@@ -1,21 +1,215 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# Forge — Autonomous AI Coding Agent
 
-# Run and deploy your AI Studio app
+Forge is a coding agent that understands a task, inspects the project, plans, writes code, runs checks, and repairs failures. It runs as a command-line tool or as a web workspace with a chat, file explorer, editor, and terminal.
 
-This contains everything you need to run your app locally.
+It needs only **Python 3.9+ and the standard library**. There is nothing to install: no pip packages, no Node build step. The web UI is plain HTML, CSS, and JavaScript.
 
-View your app in AI Studio: https://ai.studio/apps/87896ed8-41ee-4502-b41a-cb4865b1f29f
+- **Website:** https://prudhvicharan223.github.io/Android-application-/
+- **All releases:** https://github.com/prudhvicharan223/Android-application-/releases
 
-## Run Locally
+## Download for Windows
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+[**Download Forge-Windows.exe**](https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.exe) — one file, Python is bundled, no install step.
 
+1. Put `Forge.exe` in your project folder. Or run it from a terminal with `Forge.exe --cwd C:\path\to\project`.
+2. Double-click `Forge.exe`. A console window opens and the workspace opens at http://127.0.0.1:8765. Keep the console window open while you use Forge.
+3. Put your provider key in `.env` next to `Forge.exe` or in the project folder, or use Ollama. Then describe the task.
 
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
+Other Windows files on the [Releases](https://github.com/prudhvicharan223/Android-application-/releases) page:
+
+| File | What it is |
+|---|---|
+| `Forge-Windows.exe` | Single-file app with Python bundled. Windows 10/11 (64-bit). |
+| `Forge-Windows.zip` | `Forge.exe`, `.env.example`, and `README-Windows.txt` in one folder. |
+| `Forge-Windows-Portable.zip` | Source files and `Start-Forge.bat`. Needs Python 3.9+ installed. |
+| `SHA256SUMS.txt` | SHA-256 checksums for the three files above. |
+
+The exe is built on `windows-latest` by GitHub Actions and smoke-tested there: `--version`, the web API, and the bundled UI. The exe is not code-signed, so Windows SmartScreen may ask you to confirm. Python tests in your project use your installed Python (`python` or `py -3`).
+
+On macOS or Linux, run from source:
+
+```bash
+python3 agent.py --serve --open
+```
+
+## Quick start
+
+### 1. Pick a model provider
+
+Forge supports four providers. API keys are read only from environment variables or the `.env` file. They are never hardcoded and never sent to the browser.
+
+| Provider | Env var | Default model | Notes |
+|---|---|---|---|
+| Anthropic Claude | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` | Strong tool use |
+| OpenAI | `OPENAI_API_KEY` | `gpt-4.1` | Also works with compatible servers via `OPENAI_BASE_URL` |
+| Google Gemini | `GEMINI_API_KEY` | `gemini-2.5-flash` | |
+| Ollama (local) | none needed | `qwen2.5-coder:7b` | Start with `ollama serve`, then `ollama pull qwen2.5-coder:7b` |
+
+Copy `.env.example` to `.env` and set the key you have. Or export it in your shell. With `--provider auto` (the default), Forge uses the first cloud key it finds, in the order Anthropic, OpenAI, Gemini. If no key is set, it uses Ollama at `http://localhost:11434`.
+
+Every provider supports streaming text, tool calling, token tracking, retries on rate limits and server errors, and a response cache. Change the endpoint with `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GEMINI_BASE_URL`, or `OLLAMA_HOST`.
+
+### 2. Run a task (CLI)
+
+```bash
+python3 agent.py "Build a command-line todo app in Python with tests and run the tests"
+```
+
+The agent plans, writes files, runs checks, repairs errors, and prints a report with changed files, verification results, token use, and latency.
+
+Interactive chat:
+
+```bash
+python3 agent.py
+```
+
+Inside the chat, `/team <task>` runs that task with the full multi-agent pipeline, and `/solo <task>` runs it with one agent.
+
+### 3. Open the web workspace
+
+```bash
+python3 agent.py --serve --open
+```
+
+Open http://127.0.0.1:8765 (`--open` opens it for you). The workspace has:
+
+![Forge workspace](docs/ui-screenshot.png)
+
+- **Chat**: live streamed agent output, task progress chips, agent activity, approval cards, and the final report.
+- **Explorer**: project file tree with a filter. Click a file to open it.
+- **Editor**: view and edit files with Save (Ctrl+S) and Reload. Changes are backed up first and syntax-checked.
+- **Terminal**: run shell commands in the project. Destructive commands ask for confirmation.
+- **Settings**: provider, model, mode, auto-approve, and max steps.
+
+Use `--host` and `--port` to change the address. The server listens on `127.0.0.1` by default, so it is local only.
+
+## CLI options
+
+| Option | Meaning |
+|---|---|
+| `--provider auto\|anthropic\|openai\|gemini\|ollama` | Model provider. Default `auto`. |
+| `--model NAME` | Model name. Default depends on provider. |
+| `--base-url URL` | Override the provider base URL. |
+| `--mode solo\|team` | `solo`: one agent loop. `team`: multi-agent pipeline. |
+| `--max-steps N` | Tool steps per agent task. Default 25. |
+| `--max-repairs N` | Automatic repair attempts after a failed check. Default 2. |
+| `--max-tokens N` | Max reply tokens per model call. Default 4096. |
+| `--yolo` | Allow commands without asking. Destructive commands still ask. |
+| `--no-stream` | Turn off streamed text. |
+| `--json` | Print the full report as JSON. |
+| `--cwd DIR` | Project folder to work on. Default current folder. |
+| `--serve` | Start the web workspace. |
+| `--open` | Open the web workspace in the default browser. |
+| `--host`, `--port` | Web server address. Default `127.0.0.1:8765`. |
+| `--version` | Print the Forge version and exit. |
+
+## How the agent works
+
+1. You give a task.
+2. The agent indexes the project: files, languages, symbols, imports, and dependencies. Only relevant files are pulled into context.
+3. It reads, searches, plans, and calls tools one step at a time.
+4. After coding, it verifies: changed files are syntax-checked and the project test runner runs (detected automatically).
+5. If a check fails, a Debugger agent reads the error, fixes the root cause, and the check runs again. This repeats up to `--max-repairs` times.
+6. It finishes with a report: summary, changed files, verification result, usage, and timing.
+
+### Solo mode and Team mode
+
+- **Solo** runs one Developer agent loop, then verification and self-repair.
+- **Team** runs this pipeline:
+  1. **Architect** inspects the project and writes an implementation plan.
+  2. **Developer** implements the task with full tools.
+  3. **Verify** compiles changed files and runs tests.
+  4. **Debugger** repairs failures, up to the repair limit.
+  5. **Reviewer**, **Security**, and **Optimizer** review the work in parallel, without editing files.
+  6. A final report combines the plan, work summary, verification, and all findings.
+
+## Tools
+
+The agent has these tools. Each has a schema and returns plain text.
+
+| Tool | Purpose | Approval |
+|---|---|---|
+| `list_files`, `glob`, `grep` | Explore files | none |
+| `read_file` | Read a file with line numbers | none |
+| `write_file`, `edit_file` | Create or change code | none, but an existing file must be read first and syntax must be valid |
+| `delete_file` | Delete a file | always |
+| `move_file` | Move or rename | yes, unless auto-approve |
+| `run_command`, `run_tests` | Run commands and tests | yes, unless auto-approve; destructive commands always ask |
+| `compile_code` | Syntax-check or build one file (Python, C, C++, JS, TS, Java, Rust, Go) | none |
+| `install_package` | pip or npm install | yes, unless auto-approve |
+| `git_status`, `git_diff`, `git_log` | Read git state | none |
+| `git_commit` | Stage and commit | yes, unless auto-approve |
+| `search_code`, `find_references`, `outline` | Code intelligence: concept search, references, symbols | none |
+| `fetch_url` | Read documentation pages | none |
+| `memory` | Save or recall project notes | none |
+
+### Safety rules
+
+- All paths must stay inside the project folder. Paths outside it are rejected.
+- Commands, deletes, moves, installs, and commits need approval, unless auto-approve is on. Deletes and destructive commands (like `rm -rf`, `git reset --hard`, `sudo`, piping `curl` to `sh`) always need approval, even with `--yolo`.
+- An existing file cannot be overwritten until the agent reads it.
+- Changed files with invalid syntax are rejected and the agent must fix them.
+- The original of every changed or deleted file is copied to `.agent/backups/` once per session.
+- API-key-like strings are redacted from saved memory.
+- Never put API keys in source files. Use `.env` or environment variables.
+
+## Code intelligence
+
+`codebase.py` builds an incremental index of the project:
+
+- Languages: Python, C, C++, Java, JavaScript, TypeScript, Rust, Go, SQL, HTML, CSS, and more.
+- Python uses `ast` for exact symbols and imports. Other languages use pattern parsers.
+- Imports are resolved to local files to build a dependency graph.
+- Search ranks files by keyword match against symbols, paths, and tokens (with light stemming).
+- `find_references` lists definitions and uses of a symbol across files.
+- The index is cached in `.agent/cache/index.json` and only changed files are re-parsed.
+
+## Memory
+
+Stored in the project folder under `.agent/`:
+
+- `memory.json`: project notes, user preferences, task history, and compact conversation history.
+- `settings.json`: UI settings (provider, model, mode, auto-approve, max steps). No secrets.
+- `cache/index.json`: codebase index cache.
+- `backups/`: copies of changed files.
+
+The agent's history is compressed when it grows large: old tool outputs are shortened so token use stays controlled.
+
+## Performance and usage tracking
+
+Every task reports steps, model calls, tool calls, tool errors, input and output tokens, total latency, model time, tool time, and peak memory. Read-only tool calls in one model turn run in parallel. Repeated identical non-tool requests can use the in-memory response cache.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -t .
+```
+
+The suite has 58 tests. It uses a local mock of all four model APIs (real wire formats, streaming and non-streaming) to test providers, retries, tools, safeguards, code indexing, memory, the end-to-end agent loop with self-repair, the team pipeline, the web server API, and the release and landing page files. No network or API key is needed.
+
+## Project layout
+
+```
+agent.py         CLI entry point (task, chat, --serve, --open, --version)
+version.py       Version string (kept in sync with VERSION)
+orchestrator.py  Solo and team pipelines, verification, repair, reports
+engine.py        Agent loop, parallel tools, streaming, context compression
+providers.py     Anthropic, OpenAI, Gemini, Ollama: streaming, retries, cache
+tools.py         All tools, approvals, safeguards, backups
+codebase.py      Code index, symbols, imports, references, search
+memory.py        Notes, preferences, task history, settings
+server.py        Stdlib web server and JSON API
+web/             Workspace UI (index.html, style.css, app.js)
+docs/            GitHub Pages landing page and Windows download links
+packaging/       PyInstaller spec and Windows launcher files
+.github/         GitHub Actions: release builds and Pages deploy
+tests/           Unit, integration, end-to-end tests and the mock model API
+```
+
+## Releases and Pages
+
+- **Release workflow** (`.github/workflows/release.yml`): runs the tests on Linux, builds `Forge.exe` on Windows with PyInstaller, smoke-tests the exe, packages the Windows downloads, and creates or updates the GitHub Release for the version in `VERSION`.
+- **Pages workflow** (`.github/workflows/pages.yml`): publishes `docs/` to GitHub Pages. Enable Pages once in **Settings → Pages → Build and deployment → Source: GitHub Actions**. GitHub does not let the workflow token turn Pages on by itself.
+- **Landing page** (`docs/index.html`): download links, feature tour, quick start, and FAQ. The primary buttons point to `releases/latest/download/Forge-Windows.exe`.
+
+To cut a new version, update `VERSION` and `version.py`, then push to `main`. No secrets are needed: the release workflow uses the built-in `GITHUB_TOKEN`.

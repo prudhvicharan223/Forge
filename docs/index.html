@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forge — Autonomous AI coding agent for your terminal and browser</title>
+  <meta name="description" content="Forge is an open-source AI coding agent. It reads your codebase, writes code, runs checks, and repairs failures. Use Claude, GPT, Gemini, or local Ollama models. Download for Windows.">
+  <meta name="theme-color" content="#080c12">
+  <meta property="og:title" content="Forge — Autonomous AI coding agent">
+  <meta property="og:description" content="Describe the change. Forge builds it, tests it, and fixes what breaks. Free and open source. Download for Windows.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://prudhvicharan223.github.io/Android-application-/">
+  <meta property="og:image" content="https://prudhvicharan223.github.io/Android-application-/ui-screenshot.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header" id="top">
+  <div class="wrap nav">
+    <a class="brand" href="#top" aria-label="Forge home">
+      <span class="brand-mark" aria-hidden="true">F</span>
+      <span class="brand-text">Forge</span>
+      <span class="brand-tag"><span data-latest-version>v1.0.0</span></span>
+    </a>
+    <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+      <span></span><span></span><span></span>
+    </button>
+    <nav class="nav-links" id="nav-links" aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="#team">Solo &amp; Team</a>
+      <a href="#download">Download</a>
+      <a href="#docs">Docs</a>
+      <a class="btn btn-small btn-ghost" href="https://github.com/prudhvicharan223/Android-application-" target="_blank" rel="noopener">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>
+        GitHub
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- ============ HERO ============ -->
+  <section class="hero">
+    <div class="hero-glow" aria-hidden="true"></div>
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="pulse-dot" aria-hidden="true"></span> <span data-latest-version>v1.0.0</span> · Open source coding agent</p>
+        <h1>Describe the change.<br>Forge builds it, tests it, and <span class="grad">fixes what breaks.</span></h1>
+        <p class="lead">Forge is an autonomous AI coding agent for your terminal and browser. It reads your codebase, plans the work, writes the code, runs the checks, and repairs failures on its own.</p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-lg" href="https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.exe" target="_blank" rel="noopener">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M3 5.6 10.6 4v7.4H3V5.6Zm8.6-1.8L21 2v9.4h-9.4V3.8ZM3 12.6h7.6V20L3 18.4v-5.8Zm8.6 0H21V22l-9.4-1.4v-8Z"/></svg>
+            Download for Windows
+          </a>
+          <a class="btn btn-ghost btn-lg" href="#how">See how it works</a>
+        </div>
+        <p class="hero-note">Free and open source · Windows 10/11 · No Python install needed for the exe</p>
+        <ul class="provider-strip" aria-label="Supported model providers">
+          <li>Anthropic Claude</li>
+          <li>OpenAI</li>
+          <li>Google Gemini</li>
+          <li>Ollama <span>local</span></li>
+        </ul>
+      </div>
+
+      <div class="hero-visual">
+        <div class="window-frame">
+          <div class="window-bar">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="window-url">127.0.0.1:8765</span>
+            <span class="window-badge">workspace</span>
+          </div>
+          <img src="ui-screenshot.png" width="1024" height="693" alt="Forge workspace showing a chat with streamed agent output, an approval card, a file explorer, an editor, and a terminal.">
+        </div>
+        <div class="float-card float-a" aria-hidden="true">
+          <span class="tick">✓</span>
+          <div><strong>Tests passed</strong><small>Debugger repaired 1 failure</small></div>
+        </div>
+        <div class="float-card float-b" aria-hidden="true">
+          <span class="tool-dot"></span>
+          <div><strong>run_tests</strong><small>verified in 2.4s</small></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ STATS ============ -->
+  <section class="stats" aria-label="Forge at a glance">
+    <div class="wrap stats-grid">
+      <div><strong>4</strong><span>model providers, cloud or local</span></div>
+      <div><strong>21</strong><span>tools for reading, editing, and running code</span></div>
+      <div><strong>2</strong><span>modes: Solo and multi-agent Team</span></div>
+      <div><strong>0</strong><span>pip dependencies for source runs</span></div>
+    </div>
+  </section>
+
+  <!-- ============ FEATURES ============ -->
+  <section class="section" id="features">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Why Forge</p>
+        <h2>An agent that finishes the job</h2>
+        <p>Most coding assistants stop when the code is written. Forge keeps going until the checks pass or it can tell you exactly what is blocked.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="feature-card">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 7.5 9 12l-5 4.5M12 19h8M14 5l-4 14"/></svg>
+          </div>
+          <h3>Understands the repo</h3>
+          <p>Builds an incremental index of files, symbols, imports, and dependencies. Only the relevant files and symbols go into the model context, so it spends tokens where they matter.</p>
+        </article>
+        <article class="feature-card">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M14.5 4.5 19.5 9.5 8.5 20.5H3.5v-5L14.5 4.5ZM12 7l5 5M17.5 3.5a2.1 2.1 0 0 1 3 3L19 8l-3-3 .5-1.5Z"/></svg>
+          </div>
+          <h3>Plans, codes, and verifies</h3>
+          <p>Reads before it writes. Edits with syntax checks. Runs the project's test command, compiles changed files, and reports what passed or failed.</p>
+        </article>
+        <article class="feature-card">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></svg>
+          </div>
+          <h3>Fixes its own failures</h3>
+          <p>When a test or compile check fails, a Debugger agent reads the error output, fixes the root cause, and reruns the check. Two repair rounds by default.</p>
+        </article>
+        <article class="feature-card">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM2.5 20a6.5 6.5 0 0 1 13 0M16.5 11.5a3 3 0 1 0 0-6M18 14.5a5.5 5.5 0 0 1 3.5 5.5"/></svg>
+          </div>
+          <h3>A team when you need one</h3>
+          <p>Team mode adds an Architect plan, a Debugger repair loop, and parallel Reviewer, Security, and Optimizer passes. Every finding lands in one report.</p>
+        </article>
+        <article class="feature-card">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 8.5a7 7 0 0 1 12-5M19 15.5a7 7 0 0 1-12 5M17 3v5h-5M7 21v-5h5"/></svg>
+          </div>
+          <h3>Local models welcome</h3>
+          <p>Connect Ollama and keep code, prompts, and replies on your machine. Cloud keys are optional. Switch between Claude, GPT, Gemini, and local models at any time.</p>
+        </article>
+        <article class="feature-card">
+          <div class="icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3 4.5 6v5.5c0 4.6 3.1 7.9 7.5 9.5 4.4-1.6 7.5-4.9 7.5-9.5V6L12 3ZM8.7 12.2l2.2 2.2 4.4-4.5"/></svg>
+          </div>
+          <h3>Safe by default</h3>
+          <p>Paths stay inside the project. A file must be read before it can be overwritten. Commands and deletes ask first. Originals are backed up to <code>.agent/backups</code>.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ HOW IT WORKS ============ -->
+  <section class="section section-alt" id="how">
+    <div class="wrap how-grid">
+      <div class="how-copy">
+        <p class="kicker">The loop</p>
+        <h2>From a sentence to a verified change</h2>
+        <p class="section-lead">Every task follows the same loop. You can watch each step stream in the workspace and approve sensitive actions as they come.</p>
+        <ol class="steps">
+          <li>
+            <span class="step-num">01</span>
+            <div><h3>Understand</h3><p>Index the project, search for relevant files, and read the code that matters.</p></div>
+          </li>
+          <li>
+            <span class="step-num">02</span>
+            <div><h3>Plan</h3><p>In Team mode, an Architect writes a short implementation plan before any file changes.</p></div>
+          </li>
+          <li>
+            <span class="step-num">03</span>
+            <div><h3>Build</h3><p>The Developer agent calls tools step by step. Each edit is checked for valid syntax before it is saved.</p></div>
+          </li>
+          <li>
+            <span class="step-num">04</span>
+            <div><h3>Verify</h3><p>Changed files are compiled or parsed. The test runner is detected and tests are run in your project.</p></div>
+          </li>
+          <li>
+            <span class="step-num">05</span>
+            <div><h3>Repair</h3><p>On a failure, the Debugger reads the error, fixes the cause, and the check runs again.</p></div>
+          </li>
+          <li>
+            <span class="step-num">06</span>
+            <div><h3>Review and report</h3><p>Team mode runs Reviewer, Security, and Optimizer in parallel. A final report lists changes, checks, findings, tokens, and time.</p></div>
+          </li>
+        </ol>
+      </div>
+
+      <aside class="report-mock" aria-label="Example final report">
+        <div class="mock-head">
+          <span class="mock-title">task report</span>
+          <span class="status-pill">completed</span>
+        </div>
+        <div class="mock-body">
+          <p class="mock-label">Summary</p>
+          <p>Added <code>greet.py</code> with a <code>greet(name)</code> helper and covered it with two unit tests.</p>
+          <p class="mock-label">Changed files</p>
+          <ul class="file-list">
+            <li><span class="tag add">A</span> greet.py</li>
+            <li><span class="tag add">A</span> test_greet.py</li>
+          </ul>
+          <p class="mock-label">Verification</p>
+          <div class="check-row pass"><span>✓</span> Syntax check passed</div>
+          <div class="check-row pass"><span>✓</span> 2 tests passed · <code>unittest</code></div>
+          <div class="check-row info"><span>↻</span> 1 automatic repair: fixed an assertion</div>
+          <div class="mock-stats">
+            <div><strong>12</strong><span>steps</span></div>
+            <div><strong>6</strong><span>tool calls</span></div>
+            <div><strong>4.8k</strong><span>tokens</span></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ TEAM ============ -->
+  <section class="section" id="team">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Two ways to work</p>
+        <h2>Fast solo runs. A full team for hard changes.</h2>
+        <p>Switch modes per task from the workspace or with <code>--mode team</code>. Same tools, same safety rules, different depth.</p>
+      </div>
+      <div class="mode-grid">
+        <article class="mode-card">
+          <div class="mode-head">
+            <h3>Solo</h3>
+            <span class="mode-tag">quick and direct</span>
+          </div>
+          <p>One Developer agent loop, then verification and automatic repair. Best for small features, fixes, refactors, and questions about the code.</p>
+          <div class="flow">
+            <span class="role main">Developer</span>
+            <span class="arrow" aria-hidden="true">→</span>
+            <span class="role">Verify</span>
+            <span class="arrow" aria-hidden="true">→</span>
+            <span class="role">Repair</span>
+            <span class="arrow" aria-hidden="true">→</span>
+            <span class="role">Report</span>
+          </div>
+        </article>
+        <article class="mode-card featured">
+          <div class="mode-head">
+            <h3>Team</h3>
+            <span class="mode-tag accent">multi-agent pipeline</span>
+          </div>
+          <p>An Architect plans first. After verification and repair, three reviewers check the work in parallel. Best for larger changes and risky code.</p>
+          <div class="flow">
+            <span class="role main">Architect</span>
+            <span class="arrow" aria-hidden="true">→</span>
+            <span class="role main">Developer</span>
+            <span class="arrow" aria-hidden="true">→</span>
+            <span class="role">Verify + Debugger</span>
+            <span class="arrow" aria-hidden="true">→</span>
+            <span class="role review">Reviewer</span>
+            <span class="role review">Security</span>
+            <span class="role review">Optimizer</span>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ DOWNLOAD ============ -->
+  <section class="section download-section" id="download">
+    <div class="wrap">
+      <div class="download-card">
+        <div class="download-glow" aria-hidden="true"></div>
+        <div class="download-copy">
+          <p class="kicker">Windows download</p>
+          <h2>Forge for Windows</h2>
+          <p class="section-lead">One file. Python is bundled. Put <code>Forge.exe</code> in your project folder and double-click it. Forge starts a local workspace and opens it in your browser.</p>
+          <div class="download-actions">
+            <a class="btn btn-primary btn-lg btn-wide" href="https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.exe" target="_blank" rel="noopener">
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M3 5.6 10.6 4v7.4H3V5.6Zm8.6-1.8L21 2v9.4h-9.4V3.8ZM3 12.6h7.6V20L3 18.4v-5.8Zm8.6 0H21V22l-9.4-1.4v-8Z"/></svg>
+              Download Forge-Windows.exe
+            </a>
+            <a class="btn btn-ghost btn-lg" href="https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.zip" target="_blank" rel="noopener">ZIP with exe + readme</a>
+          </div>
+          <p class="download-meta">Windows 10/11 (64-bit) · <span data-latest-version>v1.0.0</span> · <a href="https://github.com/prudhvicharan223/Android-application-/releases" target="_blank" rel="noopener">All releases</a> · <a href="https://github.com/prudhvicharan223/Android-application-/releases/latest/download/SHA256SUMS.txt" target="_blank" rel="noopener">SHA-256 checksums</a></p>
+          <p class="download-small">Already have Python 3.9+? <a href="https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows-Portable.zip" target="_blank" rel="noopener">Download the portable ZIP</a> and run <code>Start-Forge.bat</code>.</p>
+
+          <ol class="download-steps">
+            <li><span>1</span><div><strong>Place the exe</strong><p>Put <code>Forge.exe</code> in your project folder. Or run it from a terminal with <code>--cwd C:\path\to\project</code>.</p></div></li>
+            <li><span>2</span><div><strong>Double-click to start</strong><p>The workspace opens at <code>http://127.0.0.1:8765</code>. It listens on your PC only. Keep the console window open.</p></div></li>
+            <li><span>3</span><div><strong>Add a model and describe the task</strong><p>Use Claude, GPT, Gemini, or local Ollama. Keys go in <code>.env</code> or your environment, never in the browser.</p></div></li>
+          </ol>
+        </div>
+
+        <div class="download-panel">
+          <div class="terminal-card">
+            <div class="terminal-bar">
+              <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span>PowerShell</span>
+            </div>
+            <pre><code><span class="c-dim">PS C:\dev\my-app&gt;</span> .\Forge.exe --version
+<span class="c-ok">Forge 1.0.0</span>
+
+<span class="c-dim">PS C:\dev\my-app&gt;</span> .\Forge.exe
+Forge workspace: http://127.0.0.1:8765
+Project: C:\dev\my-app
+Opening http://127.0.0.1:8765 in your browser...
+Keep this window open. Press Ctrl+C to stop.</code></pre>
+          </div>
+
+          <div class="env-card">
+            <div class="env-head">
+              <span class="env-title">.env</span>
+              <span class="env-note">next to Forge.exe or in your project</span>
+            </div>
+            <pre><code><span class="c-comment"># Pick one cloud provider...</span>
+ANTHROPIC_API_KEY=your-key-here
+<span class="c-comment"># OPENAI_API_KEY=your-key-here</span>
+<span class="c-comment"># GEMINI_API_KEY=your-key-here</span>
+<span class="c-comment"># ...or use local Ollama. No key needed.</span></code></pre>
+          </div>
+
+          <div class="other-platforms">
+            <h3>On macOS or Linux?</h3>
+            <p>Run Forge from source with Python 3.9+. There is nothing to install.</p>
+            <div class="code-line">
+              <pre><code>git clone https://github.com/prudhvicharan223/Android-application-.git forge
+cd forge &amp;&amp; python3 agent.py --serve --open</code></pre>
+              <button class="copy-btn" type="button" data-copy aria-label="Copy macOS and Linux commands">Copy</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ DOCS / QUICK START ============ -->
+  <section class="section section-alt" id="docs">
+    <div class="wrap">
+      <div class="section-head">
+        <p class="kicker">Quick start</p>
+        <h2>Three commands to your first task</h2>
+        <p>The same agent runs in the browser workspace and on the command line. Use whichever fits the job.</p>
+      </div>
+
+      <div class="quick-grid">
+        <article class="quick-card">
+          <span class="quick-step">1</span>
+          <h3>Run a task</h3>
+          <p>Windows exe:</p>
+          <div class="code-line">
+            <pre><code>Forge.exe "Build a todo CLI in Python with tests"</code></pre>
+            <button class="copy-btn" type="button" data-copy aria-label="Copy Windows task command">Copy</button>
+          </div>
+          <p>From source on any platform:</p>
+          <div class="code-line">
+            <pre><code>python3 agent.py "Build a todo CLI in Python with tests"</code></pre>
+            <button class="copy-btn" type="button" data-copy aria-label="Copy source task command">Copy</button>
+          </div>
+        </article>
+
+        <article class="quick-card">
+          <span class="quick-step">2</span>
+          <h3>Use a local model</h3>
+          <p>Install Ollama, pull a coding model once, then point Forge at it. No API key and no cloud calls.</p>
+          <div class="code-line">
+            <pre><code>ollama pull qwen2.5-coder:7b
+Forge.exe --provider ollama "Add input validation and tests"</code></pre>
+            <button class="copy-btn" type="button" data-copy aria-label="Copy Ollama commands">Copy</button>
+          </div>
+          <p>Ollama runs at <code>http://localhost:11434</code> by default. Change it with <code>OLLAMA_HOST</code>.</p>
+        </article>
+
+        <article class="quick-card">
+          <span class="quick-step">3</span>
+          <h3>Run the whole team</h3>
+          <p>Use Team mode for larger changes. The Architect plans first and three reviewers check the result.</p>
+          <div class="code-line">
+            <pre><code>Forge.exe --mode team "Refactor the parser and add tests"</code></pre>
+            <button class="copy-btn" type="button" data-copy aria-label="Copy Team mode command">Copy</button>
+          </div>
+          <p>In the workspace, pick <strong>Team</strong> in the top bar. In interactive chat, type <code>/team &lt;task&gt;</code>.</p>
+        </article>
+      </div>
+
+      <div class="docs-links">
+        <a href="https://github.com/prudhvicharan223/Android-application-#cli-options" target="_blank" rel="noopener">CLI options <span aria-hidden="true">→</span></a>
+        <a href="https://github.com/prudhvicharan223/Android-application-#tools" target="_blank" rel="noopener">All 21 tools <span aria-hidden="true">→</span></a>
+        <a href="https://github.com/prudhvicharan223/Android-application-#safety-rules" target="_blank" rel="noopener">Safety rules <span aria-hidden="true">→</span></a>
+        <a href="https://github.com/prudhvicharan223/Android-application-/blob/main/.env.example" target="_blank" rel="noopener">.env template <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ FAQ ============ -->
+  <section class="section" id="faq">
+    <div class="wrap faq-wrap">
+      <div class="section-head">
+        <p class="kicker">Questions</p>
+        <h2>Before you download</h2>
+      </div>
+      <div class="faq-list">
+        <details open>
+          <summary>Do I need Python on Windows?</summary>
+          <p>Not to run Forge itself. <code>Forge-Windows.exe</code> includes Python and the web workspace. You only need Python installed if you want Forge to run tests in a Python project or install pip packages, because those commands use your system Python. The portable ZIP needs Python 3.9+.</p>
+        </details>
+        <details>
+          <summary>Where do my API keys go?</summary>
+          <p>In environment variables or a <code>.env</code> file on your machine. The web server reads them and never sends them to the browser page. Keys are not included in the download. Forge also redacts common key patterns from saved project memory.</p>
+        </details>
+        <details>
+          <summary>Can it run without a cloud API key?</summary>
+          <p>Yes. Install Ollama and pull a coding model such as <code>qwen2.5-coder:7b</code>. With the <code>auto</code> provider, Forge uses Ollama when no cloud key is set. The default Ollama address is <code>http://localhost:11434</code>.</p>
+        </details>
+        <details>
+          <summary>Which files can the agent change?</summary>
+          <p>Only files inside the project folder you start Forge in. Paths that escape the folder are rejected. An existing file must be read before it can be overwritten, and a copy of the original goes to <code>.agent/backups</code>.</p>
+        </details>
+        <details>
+          <summary>Why does Windows show a SmartScreen warning?</summary>
+          <p>The exe is not code-signed yet. SmartScreen warns about many new unsigned apps. Choose <strong>More info</strong> and <strong>Run anyway</strong> if you downloaded it from this repository's Releases page. Each release includes <code>SHA256SUMS.txt</code> so you can check the file.</p>
+        </details>
+        <details>
+          <summary>Is Forge free?</summary>
+          <p>Yes. The source code is open on GitHub. You pay only your model provider, if you use a cloud provider. Local Ollama models are free.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ FINAL CTA ============ -->
+  <section class="cta">
+    <div class="wrap cta-inner">
+      <div>
+        <h2>Give Forge a task.</h2>
+        <p>Put the exe in a project folder, describe what you want, and watch it work.</p>
+      </div>
+      <div class="cta-actions">
+        <a class="btn btn-primary btn-lg" href="https://github.com/prudhvicharan223/Android-application-/releases/latest/download/Forge-Windows.exe" target="_blank" rel="noopener">Download for Windows</a>
+        <a class="btn btn-ghost btn-lg" href="https://github.com/prudhvicharan223/Android-application-" target="_blank" rel="noopener">View source on GitHub</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div class="footer-brand">
+      <a class="brand" href="#top" aria-label="Forge home">
+        <span class="brand-mark" aria-hidden="true">F</span>
+        <span class="brand-text">Forge</span>
+      </a>
+      <p>An open-source autonomous coding agent. Built with the Python standard library.</p>
+    </div>
+    <div class="footer-col">
+      <h3>Product</h3>
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="#download">Windows download</a>
+      <a href="#docs">Quick start</a>
+    </div>
+    <div class="footer-col">
+      <h3>Project</h3>
+      <a href="https://github.com/prudhvicharan223/Android-application-" target="_blank" rel="noopener">Source code</a>
+      <a href="https://github.com/prudhvicharan223/Android-application-/releases" target="_blank" rel="noopener">Releases</a>
+      <a href="https://github.com/prudhvicharan223/Android-application-#readme" target="_blank" rel="noopener">README</a>
+      <a href="https://github.com/prudhvicharan223/Android-application-/issues" target="_blank" rel="noopener">Issues</a>
+    </div>
+    <div class="footer-col">
+      <h3>Models</h3>
+      <span>Anthropic Claude</span>
+      <span>OpenAI</span>
+      <span>Google Gemini</span>
+      <span>Ollama (local)</span>
+    </div>
+  </div>
+  <div class="wrap footer-bottom">
+    <span>Forge <span data-latest-version>v1.0.0</span> · Open source on GitHub</span>
+    <span>Keys stay on your machine. Code changes are backed up.</span>
+  </div>
+</footer>
+
+<script src="site.js" defer></script>
+</body>
+</html>

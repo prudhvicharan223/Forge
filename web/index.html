@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forge — AI Coding Workspace</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">F</span>
+    <div><strong>Forge</strong><small id="rootName">workspace</small></div>
+  </div>
+  <div class="controls">
+    <label>Mode
+      <select id="modeSelect">
+        <option value="solo">Solo</option>
+        <option value="team">Team</option>
+      </select>
+    </label>
+    <label>Provider
+      <select id="providerSelect"></select>
+    </label>
+    <label class="model-label">Model
+      <input id="modelInput" list="modelList" placeholder="default" autocomplete="off">
+      <datalist id="modelList"></datalist>
+    </label>
+    <button id="loadModels" class="ghost icon" title="Load model list" type="button">&#8635;</button>
+    <label class="check" title="Allow shell and file actions without asking. Destructive commands still ask.">
+      <input type="checkbox" id="autoApprove"> Auto-approve
+    </label>
+  </div>
+  <div class="statpill" id="statPill">ready</div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <section class="panel">
+      <div class="panel-head"><h2>Explorer</h2><button id="refreshFiles" class="ghost small" title="Refresh files" type="button">&#8635;</button></div>
+      <input id="fileFilter" class="search" placeholder="Filter files..." autocomplete="off">
+      <div id="fileList" class="file-list"></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Recent tasks</h2></div>
+      <div id="taskList" class="task-list"></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Settings</h2></div>
+      <div class="setting-row">
+        <label for="maxStepsInput">Max steps per task</label>
+        <input id="maxStepsInput" type="number" min="1" max="60" value="25">
+      </div>
+      <div class="setting-row">
+        <button id="saveSettings" class="primary small" type="button">Save settings</button>
+        <span id="settingsMsg" class="muted"></span>
+      </div>
+      <p class="hint">API keys live only in server environment variables or the <code>.env</code> file. They are never sent to this page.</p>
+    </section>
+  </aside>
+
+  <section class="workspace">
+    <div class="tabs">
+      <button class="tab active" data-tab="chat" type="button">Chat</button>
+      <button class="tab" data-tab="editor" type="button">Editor <span id="editorDot" class="dot" hidden></span></button>
+      <span class="spacer"></span>
+      <span id="activeModel" class="muted"></span>
+    </div>
+
+    <div id="chatView" class="view">
+      <div id="progress" class="progress" hidden>
+        <div id="phases" class="chips"></div>
+        <div id="agents" class="chips"></div>
+      </div>
+      <div id="feed" class="feed">
+        <div class="empty-state" id="emptyState">
+          <h3>Autonomous coding workspace</h3>
+          <p>Describe a task below. The agent inspects the project, plans, edits files, runs checks, and repairs failures.</p>
+          <p class="muted">Use <b>Team</b> mode for the full pipeline: Architect, Developer, Debugger, Tester, Reviewer, Security, and Optimizer.</p>
+        </div>
+      </div>
+      <form id="composer" class="composer">
+        <textarea id="input" rows="2" placeholder="Describe a task... (Enter to send, Shift+Enter for a new line)"></textarea>
+        <button id="sendBtn" class="primary" type="submit">Send</button>
+      </form>
+    </div>
+
+    <div id="editorView" class="view" hidden>
+      <div class="editor-bar">
+        <span id="editorPath" class="mono">No file open</span>
+        <span class="spacer"></span>
+        <span id="editorStatus" class="muted"></span>
+        <button id="reloadFile" class="ghost small" type="button">Reload</button>
+        <button id="saveFile" class="primary small" type="button">Save</button>
+      </div>
+      <textarea id="editor" class="editor" spellcheck="false" disabled placeholder="Open a file from the Explorer."></textarea>
+    </div>
+
+    <div class="terminal">
+      <div class="term-head">
+        <h2>Terminal</h2>
+        <span class="muted mono" id="termCwd"></span>
+        <span class="spacer"></span>
+        <button id="termClear" class="ghost small" type="button">Clear</button>
+      </div>
+      <pre id="termOut" class="term-out"></pre>
+      <form id="termForm" class="term-form">
+        <span class="prompt">$</span>
+        <input id="termInput" autocomplete="off" spellcheck="false" placeholder="Type a command and press Enter">
+        <button class="ghost small" type="submit">Run</button>
+      </form>
+    </div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
