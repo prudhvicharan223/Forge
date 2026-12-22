@@ -1,10 +1,14 @@
-"""Orchestrator: runs the agent pipeline.
+"""Orchestrator: runs the autonomous single-agent or multi-agent pipeline.
 
-- solo mode: one Developer agent loop with all tools, then verification and
-  self-repair if a check fails.
-- team mode: Architect plans, Developer builds, tests run, Debugger repairs
-  failures, then Reviewer, Security and Optimizer agents review in parallel.
-  A final report is assembled from real results.
+- solo mode: one Senior Developer agent loop with all tools, then verification
+  and root-cause Debugger self-repair if a check fails.
+- team mode: Architect analyzes and plans; for complex multi-domain tasks,
+  specialized agents (Database, Backend, Frontend, Tester) execute in
+  dependency-ordered stages with concurrent independent work; simple tasks
+  stay lean with Senior Developer only (never spawning unnecessary agents).
+  All agents communicate through a structured MessageBus with conflict
+  detection. Verification + Debugger repair run, followed by parallel Code
+  Reviewer, Security Engineer, and Performance Optimizer reviews.
 """
 
 import os
@@ -16,11 +20,25 @@ from pathlib import Path
 
 import providers
 import tools as toolkit
+from agent_comm import MessageBus, analyze_task, parse_failure_context
 from codebase import CodeIndex
 from engine import READ_ONLY_TOOL_NAMES, AgentLoop, Stats
 from memory import Memory
 
 EXIT_RX = re.compile(r"\[exit code (\d+)\]")
+
+SPECIALIST_LABELS = {
+    "architect": "Architect",
+    "developer": "Senior Developer",
+    "frontend": "Frontend Developer",
+    "backend": "Backend Developer",
+    "database": "Database Engineer",
+    "debugger": "Debugger",
+    "security": "Security",
+    "optimizer": "Optimizer",
+    "reviewer": "Code Reviewer",
+    "tester": "Testing Agent",
+}
 
 
 def exit_code(output):
@@ -31,10 +49,32 @@ def exit_code(output):
 class Orchestrator:
     def __init__(self, root=".", provider="auto", model=None, mode="solo", approver=None,
                  auto_approve=False, max_steps=25, max_repairs=2, on_event=None,
-                 max_tokens=4096, stream=True, memory=None, index=None):
+                 max_tokens=4096, stream=True, memory=None, index=None, cancel_event=None,
+                 base_url=None, provider_options=None, local_only=None, max_parallel=None):
         self.root = Path(root).resolve()
-        self.provider = providers.resolve_provider(provider)
+        self.memory = memory or Memory(self.root)
+        settings = self.memory.settings
+        self.local_only = bool(settings.get("local_only", False)) if local_only is None else bool(local_only)
+        self.provider = providers.resolve_provider(provider, local_only=self.local_only)
         self.model = model or providers.default_model(self.provider)
+        self.base_url = base_url or (settings.get("ollama_host") or None if self.provider == "ollama" else None)
+        self.provider_options = dict(provider_options or {})
+        if self.provider == "ollama":
+            self.provider_options.setdefault("temperature", settings.get("ollama_temperature", 0.2))
+            self.provider_options.setdefault("top_p", settings.get("ollama_top_p", 0.9))
+            self.provider_options.setdefault("num_ctx", settings.get("ollama_num_ctx", 0))
+            self.provider_options.setdefault("timeout", settings.get("ollama_timeout", 600))
+            self.provider_options.setdefault("keep_alive", settings.get("ollama_keep_alive", "5m"))
+            self.provider_options.setdefault("tool_mode", settings.get("ollama_tool_mode", "auto"))
+            if max_tokens == 4096 and settings.get("ollama_max_tokens"):
+                max_tokens = int(settings.get("ollama_max_tokens") or 4096)
+        self.execution = "local" if providers.is_local_provider(self.provider, self.base_url) else "cloud"
+        if max_parallel is not None:
+            self.max_parallel = max(1, min(6, int(max_parallel)))
+        elif self.provider == "ollama":
+            self.max_parallel = max(1, min(4, int(settings.get("ollama_parallel") or 1)))
+        else:
+            self.max_parallel = 3
         self.mode = mode
         self.max_steps = max_steps
         self.max_repairs = max_repairs
@@ -42,13 +82,21 @@ class Orchestrator:
         self.stream = stream
         self.approver = approver
         self.on_event = on_event or (lambda kind, **data: None)
-        self.memory = memory or Memory(self.root)
         self.index = index or CodeIndex(self.root)
+        self.cancel_event = cancel_event or threading.Event()
+        self.bus = MessageBus(on_message=lambda msg: self.emit("agent_message", message=msg))
         self.tool_ctx = toolkit.ToolContext(
             self.root, approver=self._approve, auto_approve=auto_approve,
             index=self.index, memory=self.memory, on_event=self._tool_event,
         )
         self._log_lock = threading.Lock()
+
+    def cancel(self):
+        """Request graceful cancellation of the active task."""
+        self.cancel_event.set()
+
+    def _is_cancelled(self):
+        return self.cancel_event.is_set()
 
     # ---------- events ----------
     def emit(self, kind, **data):
@@ -62,6 +110,8 @@ class Orchestrator:
             self.emit(kind, **data)
 
     def _approve(self, action, detail, destructive):
+        if self._is_cancelled():
+            return False
         return bool(self.approver(action, detail, destructive)) if self.approver else False
 
     # ---------- helpers ----------
@@ -72,7 +122,9 @@ class Orchestrator:
             self.tool_ctx, self.provider, self.model, role=role,
             max_steps=max_steps or self.max_steps, max_tokens=self.max_tokens,
             on_event=self.emit, stream=self.stream, extra_system=extra_system,
-            tool_names=tool_names, label=label or role,
+            tool_names=tool_names, label=label or role, cancel_event=self.cancel_event,
+            provider_options=self.provider_options, base_url=self.base_url,
+            local_only=self.local_only,
         )
         result = loop.run(task, context_block=context_block)
         total.merge(loop.stats)
@@ -88,13 +140,23 @@ class Orchestrator:
         return result
 
     def _changed_files(self):
-        return sorted(self.tool_ctx.changed)
+        with self.tool_ctx._lock:
+            return sorted(self.tool_ctx.changed)
 
     def _change_context(self, max_chars=6000):
         changed = self._changed_files()
         if not changed:
             return "No files were changed."
         parts = ["Changed files: " + ", ".join(changed)]
+        # Include change impact analysis from the dependency graph.
+        try:
+            impact = self.index.impact_of(changed, max_depth=3)
+            if impact.get("direct"):
+                parts.append("Direct dependents: " + ", ".join(impact["direct"][:10]))
+            if impact.get("affected_tests"):
+                parts.append("Affected tests: " + ", ".join(impact["affected_tests"][:10]))
+        except Exception:
+            pass
         # Include a compact diff when git is available.
         try:
             out, code = toolkit._git(self.tool_ctx, ["diff", "--stat"])
@@ -116,7 +178,7 @@ class Orchestrator:
             budget -= len(snippet)
         return "\n".join(parts)
 
-    # ---------- verification ----------
+    # ---------- verification & advanced debugging ----------
     def verify(self):
         """Compile changed files and run the detected test command."""
         issues = []
@@ -129,7 +191,7 @@ class Orchestrator:
         command = toolkit.detect_test_command(self.root)
         ran = False
         output = ""
-        if command:
+        if command and not self._is_cancelled():
             output = toolkit.run_tests(self.tool_ctx)
             denied = output.startswith("Error: command was not approved")
             if not denied and not output.startswith("Error:"):
@@ -137,10 +199,12 @@ class Orchestrator:
                 code = exit_code(output)
                 if code not in (0, None):
                     issues.append("Tests failed (exit code %s):\n%s" % (code, output[-3000:]))
+        diagnosis = parse_failure_context(issues, root=self.root, index=self.index) if issues else None
         result = {
             "ran": ran, "ok": not issues, "issues": issues, "repairs": 0,
             "command": command if ran else "", "output": output[-4000:],
             "test_found": bool(command), "changed": self._changed_files(),
+            "diagnosis": diagnosis,
         }
         self.emit("verify", **result)
         return result
@@ -148,16 +212,49 @@ class Orchestrator:
     def _verify_repair(self, task, total, logs):
         check = self.verify()
         attempts = 0
-        while not check["ok"] and attempts < self.max_repairs:
+        prior_attempts = []
+        while not check["ok"] and attempts < self.max_repairs and not self._is_cancelled():
             attempts += 1
             problem = "\n\n".join(check["issues"])[:6000]
+            diag = check.get("diagnosis") or parse_failure_context(check["issues"], root=self.root, index=self.index)
+            diag_brief = diag.get("brief", "")
+            self.bus.send(
+                sender="verifier", recipient="debugger", kind="diagnostic",
+                subject="Verification failure (attempt %d)" % attempts,
+                body=diag_brief or problem[:400],
+                files=diag.get("primary_files", []),
+                severity="high", priority=9,
+            )
             self.emit("phase", name="repair", attempt=attempts)
-            self._run_loop(
+            prompt_parts = [
+                "The verification failed after the previous work on this task.",
+                "Original task:\n%s" % task,
+            ]
+            if diag_brief:
+                prompt_parts.append("Failure analysis:\n%s" % diag_brief)
+            if prior_attempts:
+                prompt_parts.append(
+                    "Previous repair attempt(s) did not fully resolve the failure:\n%s\n"
+                    "Do NOT repeat the same unsuccessful approach."
+                    % "\n".join("- Attempt %d: %s" % (i + 1, s) for i, s in enumerate(prior_attempts))
+                )
+            prompt_parts.append("Failure output:\n%s" % problem)
+            prompt_parts.append(
+                "Identify the true root cause, inspect related files and dependencies, "
+                "apply the smallest targeted fix, and re-run the check to prove there are no regressions."
+            )
+            dbg_result = self._run_loop(
                 "debugger",
-                "The verification failed after the previous work on this task.\n"
-                "Original task:\n%s\n\nFailure output:\n%s\n\n"
-                "Find the root cause, fix the code, and re-run the check to prove it passes." % (task, problem),
+                "\n\n".join(prompt_parts),
                 total, logs, label="debugger #%d" % attempts,
+            )
+            prior_attempts.append((dbg_result.get("text") or "no summary")[:240].replace("\n", " "))
+            self.bus.send(
+                sender="debugger", recipient="architect", kind="handoff",
+                subject="Repair attempt %d completed" % attempts,
+                body=(dbg_result.get("text") or "")[:600],
+                files=self._changed_files(),
+                severity="info", priority=7,
             )
             check = self.verify()
         check["repairs"] = check.get("repairs", 0) + attempts
@@ -171,6 +268,8 @@ class Orchestrator:
             if reason == "provider_error":
                 return self._report(task, total, logs, "failed",
                                     "The model call failed: %s" % developer.get("text", ""), None)
+            if reason == "cancelled":
+                return self._report(task, total, logs, "cancelled", "Task cancelled by user.", None)
             if reason == "step_limit":
                 note = "Stopped at the step limit. Some work may be incomplete."
             else:
@@ -179,7 +278,8 @@ class Orchestrator:
             note = ""
         self.emit("phase", name="verify")
         check = self._verify_repair(task, total, logs)
-        self.memory.save_conversation("solo-" + str(int(time.time())), self.tool_ctx_changelog(logs))
+        if self._is_cancelled():
+            return self._report(task, total, logs, "cancelled", "Task cancelled by user.", check)
         status = "completed" if check["ok"] and developer.get("ok") else "needs_attention"
         summary = developer.get("text", "")
         if note:
@@ -195,6 +295,7 @@ class Orchestrator:
 
     # ---------- team ----------
     def _run_team(self, task, total, logs):
+        task_plan = analyze_task(task, index=self.index)
         self.emit("phase", name="architect")
         plan_result = self._run_loop(
             "architect", task + "\n\nInspect the project and write the implementation plan.",
@@ -202,27 +303,114 @@ class Orchestrator:
         )
         plan = plan_result.get("text", "")
         if not plan_result.get("ok") and plan_result.get("reason") == "provider_error":
-            return self._report(task, total, logs, "failed", "The model call failed: %s" % plan, None)
-        self.emit("plan", text=plan)
+            return self._report(task, total, logs, "failed", "The model call failed: %s" % plan, None,
+                                task_plan=task_plan)
+        if plan_result.get("reason") == "cancelled" or self._is_cancelled():
+            return self._report(task, total, logs, "cancelled", "Task cancelled by user.", None,
+                                plan=plan, task_plan=task_plan)
+        self.bus.send(
+            sender="architect", recipient="all", kind="plan",
+            subject="Implementation plan (%s task)" % task_plan["complexity"],
+            body=plan[:1500],
+            priority=10,
+        )
+        self.emit("plan", text=plan, task_plan=task_plan)
 
-        self.emit("phase", name="develop")
-        dev_prompt = task
-        if plan:
-            dev_prompt = "Task:\n%s\n\nImplementation plan from the Architect:\n%s\n\nImplement the task now." % (task, plan[:8000])
-        developer = self._run_loop("developer", dev_prompt, total, logs, label="developer")
-        if developer.get("reason") == "provider_error":
-            return self._report(task, total, logs, "failed",
-                                "The model call failed: %s" % developer.get("text", ""), None)
+        # Simple/focused tasks: lean Senior Developer only (never spawn unnecessary agents).
+        # Complex multi-domain tasks: execute dependency-ordered specialist stages.
+        stages = task_plan.get("stages") or []
+        if not stages:
+            self.emit("phase", name="develop")
+            dev_prompt = task
+            if plan:
+                dev_prompt = "Task:\n%s\n\nImplementation plan from the Architect:\n%s\n\nImplement the task now." % (
+                    task, plan[:8000],
+                )
+            developer = self._run_loop("developer", dev_prompt, total, logs, label="developer")
+            if developer.get("reason") == "provider_error":
+                return self._report(task, total, logs, "failed",
+                                    "The model call failed: %s" % developer.get("text", ""), None,
+                                    plan=plan, task_plan=task_plan)
+            if developer.get("reason") == "cancelled" or self._is_cancelled():
+                return self._report(task, total, logs, "cancelled", "Task cancelled by user.", None,
+                                    plan=plan, task_plan=task_plan)
+            self.bus.send(
+                sender="developer", recipient="all", kind="handoff",
+                subject="Implementation complete",
+                body=(developer.get("text") or "")[:800],
+                files=self._changed_files(),
+                priority=8,
+            )
+            primary_summary = developer.get("text", "") or plan
+        else:
+            stage_summaries = []
+            for idx, stage in enumerate(stages, 1):
+                if self._is_cancelled():
+                    return self._report(task, total, logs, "cancelled", "Task cancelled by user.", None,
+                                        plan=plan, task_plan=task_plan)
+                stage_name = "develop" if idx == 1 else ("stage-%d" % idx)
+                self.emit("phase", name=stage_name, roles=stage)
+
+                def run_specialist(role):
+                    team_ctx = self.bus.context_for(role, max_chars=1800)
+                    sp_prompt = (
+                        "Task:\n%s\n\nArchitect plan:\n%s\n\n"
+                        "%s"
+                        "Focus on your specialization (%s). Do not duplicate work assigned to other agents. "
+                        "Finish with a concise handoff summary naming the files you created or changed."
+                        % (
+                            task, (plan or "")[:6000],
+                            (team_ctx + "\n\n") if team_ctx else "",
+                            SPECIALIST_LABELS.get(role, role),
+                        )
+                    )
+                    res = self._run_loop(role, sp_prompt, total, logs,
+                                         label=SPECIALIST_LABELS.get(role, role))
+                    self.bus.send(
+                        sender=role, recipient="all", kind="handoff",
+                        subject="%s handoff" % SPECIALIST_LABELS.get(role, role),
+                        body=(res.get("text") or "")[:800],
+                        files=self._changed_files(),
+                        priority=7,
+                    )
+                    return role, res
+
+                if len(stage) > 1 and self.max_parallel > 1:
+                    with ThreadPoolExecutor(max_workers=min(self.max_parallel, len(stage)), thread_name_prefix="spec") as pool:
+                        outcomes = list(pool.map(run_specialist, stage))
+                else:
+                    outcomes = [run_specialist(r) for r in stage]
+
+                for role, res in outcomes:
+                    if res.get("reason") == "provider_error":
+                        return self._report(task, total, logs, "failed",
+                                            "The model call failed in %s: %s" % (role, res.get("text", "")),
+                                            None, plan=plan, task_plan=task_plan)
+                    if res.get("text"):
+                        stage_summaries.append("### %s\n%s" % (SPECIALIST_LABELS.get(role, role), res["text"][:1000]))
+            primary_summary = "\n\n".join(stage_summaries) or plan
 
         self.emit("phase", name="verify")
         check = self._verify_repair(task, total, logs)
+        if self._is_cancelled():
+            return self._report(task, total, logs, "cancelled", "Task cancelled by user.", check,
+                                plan=plan, task_plan=task_plan)
 
         self.emit("phase", name="review")
         reviews = self._run_reviews(task, plan, total, logs)
+        conflicts = self.bus.detect_conflicts()
+        if conflicts:
+            self.emit("conflicts", conflicts=conflicts)
+            for c in conflicts:
+                self.bus.send(
+                    sender="architect", recipient="all", kind="conflict",
+                    subject="Conflict detected on %s" % c["file"],
+                    body=c["reason"], files=[c["file"]], severity="medium", priority=9,
+                )
 
         status = "completed" if check["ok"] else "needs_attention"
-        summary = developer.get("text", "") or plan
-        return self._report(task, total, logs, status, summary, check, plan=plan, reviews=reviews)
+        return self._report(task, total, logs, status, primary_summary, check,
+                            plan=plan, reviews=reviews, conflicts=conflicts, task_plan=task_plan)
 
     def _run_reviews(self, task, plan, total, logs):
         context = self._change_context()
@@ -237,29 +425,49 @@ class Orchestrator:
 
         def run_one(item):
             role, label = item
-            return self._run_loop(role, base, total, logs, max_steps=min(8, self.max_steps),
-                                  tool_names=READ_ONLY_TOOL_NAMES, label=label)
+            outcome = self._run_loop(role, base, total, logs, max_steps=min(8, self.max_steps),
+                                     tool_names=READ_ONLY_TOOL_NAMES, label=label)
+            text = outcome.get("text", "")
+            severity = "info" if "no issues found" in text.lower() else "medium"
+            self.bus.send(
+                sender=role, recipient="architect", kind="finding",
+                subject="%s review" % label, body=text[:1200],
+                severity=severity, priority=6,
+            )
+            return outcome
 
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="review") as pool:
-            outcomes = list(pool.map(run_one, roles))
+        if self.max_parallel > 1:
+            with ThreadPoolExecutor(max_workers=min(self.max_parallel, len(roles)), thread_name_prefix="review") as pool:
+                outcomes = list(pool.map(run_one, roles))
+        else:
+            outcomes = [run_one(item) for item in roles]
         for (role, label), outcome in zip(roles, outcomes):
-            results.append({"agent": role, "label": label, "text": outcome.get("text", ""),
-                            "ok": outcome.get("ok", False)})
+            results.append({
+                "agent": role, "label": label, "text": outcome.get("text", ""),
+                "ok": outcome.get("ok", False),
+            })
         return results
 
     def _developer_summary(self, logs):
         for e in reversed(logs):
-            if e["role"] == "developer":
+            if e["role"] in ("developer", "backend", "frontend", "database", "tester"):
                 return (e["text"] or "")[:3000]
         return ""
 
     # ---------- report ----------
-    def _report(self, task, total, logs, status, summary, check, plan=None, reviews=None):
+    def _report(self, task, total, logs, status, summary, check, plan=None,
+                reviews=None, conflicts=None, task_plan=None):
         changed = self._changed_files()
+        conflicts = conflicts or []
         lines = ["# Task report", "", "**Status:** %s" % status, "", "## Task", task, "",
                  "## Summary", summary or "(no summary from the agent)", ""]
         if plan:
             lines += ["## Plan", plan[:6000], ""]
+        if task_plan and task_plan.get("specialists"):
+            lines += ["## Team schedule",
+                      "- Complexity: %s" % task_plan.get("complexity", "moderate"),
+                      "- Domains: %s" % (", ".join(task_plan.get("domains") or []) or "general"),
+                      "- Specialists: %s" % ", ".join(task_plan["specialists"]), ""]
         lines += ["## Changed files", "\n".join("- " + f for f in changed) if changed else "- (none)", ""]
         lines.append("## Verification")
         if check is None:
@@ -285,25 +493,40 @@ class Orchestrator:
                 lines.append("### %s" % review["label"])
                 lines.append((review["text"] or "(no findings)")[:3000])
                 lines.append("")
+        if conflicts:
+            lines.append("## Detected conflicts")
+            for c in conflicts:
+                lines.append("- **%s**: %s" % (c["file"], c["reason"]))
+            lines.append("")
         lines += ["## Execution log", "| Agent | Status | Step count | Summary |", "|---|---|---|---|"]
         for e in logs:
             short = (e["text"] or "").replace("\n", " ").replace("|", "/")[:140]
-            lines.append("| %s | %s | %s | %s |" % (e["label"], "ok" if e["ok"] else e["reason"] or "stopped",
-                                                    e["stats"].get("steps", 0), short))
+            lines.append("| %s | %s | %s | %s |" % (
+                e["label"], "ok" if e["ok"] else e["reason"] or "stopped",
+                e["stats"].get("steps", 0), short,
+            ))
         stats = total.snapshot()
-        lines += ["", "## Usage and performance",
-                  "- Steps: %d, model calls: %d, tool calls: %d, tool errors: %d" % (
-                      stats["steps"], stats["llm_calls"], stats["tool_calls"], stats["errors"]),
-                  "- Tokens: %d in, %d out (%d total)" % (
-                      stats["input_tokens"], stats["output_tokens"], stats["total_tokens"]),
-                  "- Latency: %.2fs total (model %.2fs, tools %.2fs)" % (
-                      stats["latency_ms"] / 1000.0, stats["llm_ms"] / 1000.0, stats["tool_ms"] / 1000.0),
-                  "- Peak memory (RSS): %.1f MB" % stats["max_rss_mb"]]
+        lines += [
+            "", "## Usage and performance",
+            "- Steps: %d, model calls: %d, tool calls: %d, tool errors: %d" % (
+                stats["steps"], stats["llm_calls"], stats["tool_calls"], stats["errors"]),
+            "- Tokens: %d in, %d out (%d total)" % (
+                stats["input_tokens"], stats["output_tokens"], stats["total_tokens"]),
+            "- Latency: %.2fs total (model %.2fs, tools %.2fs)" % (
+                stats["latency_ms"] / 1000.0, stats["llm_ms"] / 1000.0, stats["tool_ms"] / 1000.0),
+            "- Peak memory (RSS): %.1f MB" % stats["max_rss_mb"],
+        ]
+        if stats.get("dedup_hits"):
+            lines.append("- Read deduplication hits: %d (%.1f KB saved)" % (
+                stats["dedup_hits"], stats.get("dedup_bytes_saved", 0) / 1024.0))
         return {
             "status": status, "summary": summary or "", "report": "\n".join(lines),
             "changed": changed, "verification": check, "stats": stats,
             "logs": logs, "plan": plan or "", "reviews": reviews or [],
+            "conflicts": conflicts, "messages": self.bus.all_messages(),
+            "task_plan": task_plan or {}, "tool_stats": self.tool_ctx.tool_stats(),
             "provider": self.provider, "model": self.model, "mode": self.mode,
+            "execution": self.execution, "local_only": self.local_only,
         }
 
     # ---------- entry ----------
@@ -311,9 +534,12 @@ class Orchestrator:
         task_id = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(3).hex()
         if mode:
             self.mode = mode
+        self.cancel_event.clear()
         self.emit("task_start", task_id=task_id, task=task, mode=self.mode,
-                  provider=self.provider, model=self.model)
-        self.tool_ctx.changed.clear()
+                  provider=self.provider, model=self.model,
+                  execution=self.execution, local_only=self.local_only)
+        with self.tool_ctx._lock:
+            self.tool_ctx.changed.clear()
         total = Stats()
         logs = []
         try:
@@ -329,8 +555,11 @@ class Orchestrator:
         report["mode"] = self.mode
         report["task"] = task
         try:
-            self.memory.add_task(task_id, task, report["status"], report["summary"],
-                                 report["stats"], [e["label"] for e in logs])
+            self.memory.add_task(
+                task_id, task, report["status"], report["summary"],
+                report["stats"], [e["label"] for e in logs],
+                changed=report["changed"], mode=self.mode,
+            )
             self.memory.save_conversation(task_id, self.tool_ctx_changelog(logs))
         except Exception:
             pass

@@ -1,21 +1,27 @@
 """Web workspace server, built on the standard library only.
 
-Serves the single-page UI in web/ and a small JSON API:
-  GET  /api/state            settings, providers, stats
+Serves the single-page UI in web/ and a JSON API:
+  GET  /api/state            settings, providers, stats, summary
   GET  /api/files            project file list
   GET  /api/file?path=       read a file
-  POST /api/file             save a file (with backup and syntax warning)
+  POST /api/file             save a file (atomic, with backup and syntax warning)
   GET  /api/models?provider= list models known to a provider
-  GET  /api/search?q=        code search over the index
+  GET  /api/search?q=        BM25 code search over the index
+  GET  /api/index            architecture summary, symbols, dependencies, cycles
+  GET  /api/impact?path=     change impact analysis for a file
+  GET  /api/memory           project notes, architecture notes, preferences
+  POST /api/memory           save or delete a project/architecture note
+  GET  /api/stats            runtime cache, index, and memory stats
   POST /api/settings         save non-secret settings
   GET  /api/tasks            recent task history
   POST /api/chat             start a task; poll /api/task for events
+  POST /api/cancel           request graceful cancellation of a running task
   GET  /api/task?id=&since=  task events and report
   POST /api/approve          allow or deny a pending tool action
   POST /api/terminal         run a shell command typed by the user
 
 Binds to 127.0.0.1 by default. API keys stay in environment variables and are
-never sent to the browser.
+never sent to the browser. Enforces Origin/Host CSRF guards and security headers.
 """
 
 import json
@@ -31,11 +37,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import hardware
+import ollama_client
 import providers
 import tools as toolkit
 import version
 from codebase import CodeIndex
-from memory import Memory
+from memory import Memory, redact
 from orchestrator import Orchestrator
 
 
@@ -48,8 +56,16 @@ def web_dir():
 WEB_DIR = web_dir()
 MAX_BODY = 3 * 1024 * 1024
 MAX_FILE_VIEW = 1_000_000
-TREE_SKIP = {".git", ".agent", "node_modules", "__pycache__", ".venv", "venv", "build", "dist",
-             "target", ".pytest_cache", ".mypy_cache", ".gradle", ".idea", ".build-outputs", ".next"}
+MAX_TASK_EVENTS = 2500
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+TREE_SKIP = {
+    ".git", ".agent", "node_modules", "__pycache__", ".venv", "venv", "build", "dist",
+    "target", ".pytest_cache", ".mypy_cache", ".gradle", ".idea", ".build-outputs", ".next",
+}
+CSP_HEADER = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
 
 
 class TaskState:
@@ -64,6 +80,7 @@ class TaskState:
         self.error = ""
         self.pending = {}
         self.approvals = {}
+        self.cancel_event = threading.Event()
         self.lock = threading.Lock()
         self.created = time.time()
 
@@ -75,11 +92,94 @@ class TaskState:
         with self.lock:
             self.seq += 1
             self.events.append(dict(data, seq=self.seq, kind=kind, time=time.time()))
-        return self.seq
+            if len(self.events) > MAX_TASK_EVENTS:
+                del self.events[: len(self.events) - MAX_TASK_EVENTS]
+            return self.seq
 
     def events_since(self, since):
         with self.lock:
             return [e for e in self.events if e["seq"] > since]
+
+    def snapshot_meta(self, since):
+        with self.lock:
+            return {
+                "id": self.id,
+                "status": self.status,
+                "error": self.error,
+                "events": [e for e in self.events if e["seq"] > since],
+                "last_seq": self.seq,
+                "report": self.report,
+                "mode": self.mode,
+            }
+
+    def set_pending(self, rid, event):
+        with self.lock:
+            self.pending[rid] = event
+
+    def pop_pending(self, rid):
+        with self.lock:
+            return self.pending.pop(rid, None)
+
+    def resolve_approval(self, rid, allow):
+        with self.lock:
+            event = self.pending.get(rid)
+            if event is None:
+                return False
+            self.approvals[rid] = bool(allow)
+            event.set()
+            return True
+
+    def pop_approval(self, rid):
+        with self.lock:
+            return bool(self.approvals.pop(rid, False))
+
+    def cancel_all_pending(self):
+        with self.lock:
+            for rid, event in list(self.pending.items()):
+                self.approvals[rid] = False
+                event.set()
+
+
+class PullJob:
+    def __init__(self, job_id, model, base_url):
+        self.id = job_id
+        self.model = model
+        self.base_url = base_url
+        self.status = "starting"
+        self.percent = 0
+        self.completed = 0
+        self.total = 0
+        self.completed_label = "0 B"
+        self.total_label = "0 B"
+        self.done = False
+        self.error = ""
+        self.cancel_event = threading.Event()
+        self.lock = threading.Lock()
+
+    def update(self, ev):
+        with self.lock:
+            self.status = str(ev.get("status") or self.status)
+            self.percent = int(ev.get("percent") or self.percent)
+            self.completed = int(ev.get("completed") or self.completed)
+            self.total = int(ev.get("total") or self.total)
+            self.completed_label = str(ev.get("completed_label") or self.completed_label)
+            self.total_label = str(ev.get("total_label") or self.total_label)
+            self.done = bool(ev.get("done", self.done))
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "id": self.id,
+                "model": self.model,
+                "status": self.status,
+                "percent": self.percent,
+                "completed": self.completed,
+                "total": self.total,
+                "completed_label": self.completed_label,
+                "total_label": self.total_label,
+                "done": self.done,
+                "error": self.error,
+            }
 
 
 class App:
@@ -88,8 +188,10 @@ class App:
         self.memory = Memory(self.root)
         self.index = CodeIndex(self.root)
         self.tasks = {}
+        self.pulls = {}
         self.lock = threading.Lock()
         self.models_cache = {}
+        self._models_lock = threading.Lock()
 
     # ---------- helpers ----------
     def safe_path(self, rel):
@@ -99,8 +201,63 @@ class App:
     def rel(self, path):
         return toolkit._rel(self.root, path)
 
+    def _ollama_host(self, override=None):
+        return ollama_client.normalize_host(override or self.memory.settings.get("ollama_host") or None)
+
+    def ollama_models_detail(self, base_url=None):
+        url = self._ollama_host(base_url)
+        models = ollama_client.list_tags(url, timeout=5)
+        running_map = {}
+        try:
+            for r in ollama_client.list_running(url, timeout=3):
+                running_map[r["name"]] = r
+        except Exception:
+            pass
+        for m in models:
+            run = running_map.get(m["name"])
+            m["loaded"] = bool(run)
+            m["processor"] = run.get("processor", "") if run else ""
+            m["gpu_percent"] = run.get("gpu_percent", 0) if run else 0
+            m["context_length"] = run.get("context_length", 0) if run else 0
+        return {"url": url, "models": models, "running": list(running_map.values())}
+
+    def start_pull(self, model_name, base_url=None):
+        clean = ollama_client.validate_model_name(model_name)
+        url = self._ollama_host(base_url)
+        job_id = uuid.uuid4().hex[:10]
+        job = PullJob(job_id, clean, url)
+        with self.lock:
+            self.pulls[job_id] = job
+            if len(self.pulls) > 30:
+                for old_id in list(self.pulls)[: len(self.pulls) - 30]:
+                    if self.pulls[old_id].done:
+                        self.pulls.pop(old_id, None)
+
+        def worker():
+            try:
+                ollama_client.pull_model(
+                    clean, base_url=url,
+                    on_progress=job.update,
+                    cancel_event=job.cancel_event,
+                )
+                with job.lock:
+                    job.done = True
+                    job.status = "success"
+                    job.percent = 100
+                with self._models_lock:
+                    self.models_cache.pop("ollama", None)
+            except Exception as exc:
+                with job.lock:
+                    job.done = True
+                    job.error = redact(str(exc))
+                    job.status = "cancelled" if job.cancel_event.is_set() else "error"
+
+        threading.Thread(target=worker, name="pull-" + job_id, daemon=True).start()
+        return job.snapshot()
+
     def state(self):
         settings = dict(self.memory.settings)
+        ollama_url = self._ollama_host()
         info = {}
         for name in providers.PROVIDER_ORDER:
             meta = providers.PROVIDERS[name]
@@ -108,15 +265,25 @@ class App:
                 "ready": providers.provider_ready(name),
                 "default_model": providers.default_model(name),
                 "key_env": meta["env_key"],
-                "base": providers.base_url_for(name),
+                "base": ollama_url if name == "ollama" else providers.base_url_for(name),
+                "is_local": providers.is_local_provider(name, ollama_url if name == "ollama" else None),
             }
         last = self.memory.recent_tasks(1)
+        pref = settings.get("provider") or "auto"
+        try:
+            resolved = providers.resolve_provider(pref, local_only=bool(settings.get("local_only")))
+        except providers.ProviderError:
+            resolved = "ollama"
+        exec_mode = "local" if providers.is_local_provider(resolved, ollama_url) else "cloud"
         return {
             "root": self.root.name, "root_path": str(self.root),
             "settings": settings, "providers": info,
+            "execution_mode": exec_mode,
             "last_stats": (last[0].get("stats") if last else None),
             "tool_count": len(toolkit.TOOLS),
             "version": version.__version__,
+            "memory_stats": self.memory.stats(),
+            "cache": providers.CACHE.stats(),
         }
 
     def list_files(self, limit=4000):
@@ -150,8 +317,13 @@ class App:
             mtime = full.stat().st_mtime
         except OSError:
             mtime = 0
-        return {"path": self.rel(full), "content": data.decode("utf-8", errors="replace"),
-                "lang": toolkit.language_of(rel), "mtime": mtime, "size": len(data)}
+        return {
+            "path": self.rel(full),
+            "content": data.decode("utf-8", errors="replace"),
+            "lang": toolkit.language_of(rel),
+            "mtime": mtime,
+            "size": len(data),
+        }
 
     def save_file(self, rel, content):
         if not isinstance(content, str):
@@ -164,25 +336,38 @@ class App:
         ctx = toolkit.ToolContext(self.root, auto_approve=True)
         if full.exists():
             toolkit._backup(ctx, full)
-        full.parent.mkdir(parents=True, exist_ok=True)
-        full.write_text(content, encoding="utf-8")
+        toolkit._atomic_write_text(full, content)
         warning = toolkit.check_syntax_content(full, content)
         self.index.invalidate()
-        return {"saved": True, "path": self.rel(full), "warning": warning,
-                "bytes": len(content.encode("utf-8"))}
+        return {
+            "saved": True, "path": self.rel(full), "warning": warning,
+            "bytes": len(content.encode("utf-8")),
+        }
 
     def list_models(self, provider):
         if provider not in providers.PROVIDERS:
             raise ValueError("Unknown provider.")
-        cached = self.models_cache.get(provider)
-        if cached and time.time() - cached[0] < 60:
-            return cached[1]
+        if provider == "ollama":
+            return providers.list_models("ollama", base_url=self._ollama_host())
+        with self._models_lock:
+            cached = self.models_cache.get(provider)
+            if cached and time.time() - cached[0] < 60:
+                return list(cached[1])
         names = providers.list_models(provider)
         default = providers.default_model(provider)
         if default not in names:
             names = [default] + names
-        self.models_cache[provider] = (time.time(), names)
+        with self._models_lock:
+            self.models_cache[provider] = (time.time(), list(names))
         return names
+
+    def index_overview(self):
+        arch = self.index.architecture_summary()
+        return {
+            "summary": self.index.summary(),
+            "architecture": arch,
+            "files": self.index.index()[:200],
+        }
 
     def start_task(self, body):
         message = (body.get("message") or "").strip()
@@ -195,7 +380,11 @@ class App:
         if mode not in ("solo", "team"):
             mode = "solo"
         provider = body.get("provider") or settings.get("provider") or "auto"
-        resolved = providers.resolve_provider(provider)
+        local_only = bool(body.get("local_only", settings.get("local_only", False)))
+        try:
+            resolved = providers.resolve_provider(provider, local_only=local_only)
+        except providers.ProviderError as exc:
+            raise ValueError(str(exc))
         if not providers.provider_ready(resolved):
             env = providers.PROVIDERS[resolved]["env_key"]
             raise ValueError("Provider %s is not configured. Set %s on the server." % (resolved, env))
@@ -207,57 +396,78 @@ class App:
             max_steps = max(1, min(60, int(body.get("max_steps") or settings.get("max_steps") or 25)))
         except (TypeError, ValueError):
             max_steps = 25
+        try:
+            max_repairs = max(0, min(5, int(body.get("max_repairs") if body.get("max_repairs") is not None else settings.get("max_repairs", 2))))
+        except (TypeError, ValueError):
+            max_repairs = 2
         task_id = uuid.uuid4().hex[:10]
         state = TaskState(task_id, message, mode)
         with self.lock:
             self.tasks[task_id] = state
-            # keep the task table small
             if len(self.tasks) > 60:
-                for old_id in list(self.tasks)[:len(self.tasks) - 60]:
+                for old_id in list(self.tasks)[: len(self.tasks) - 60]:
                     if self.tasks[old_id].status != "running":
                         self.tasks.pop(old_id, None)
         thread = threading.Thread(
-            target=self._run_task, args=(state, resolved, model, auto_approve, max_steps),
+            target=self._run_task, args=(state, resolved, model, auto_approve, max_steps, max_repairs, local_only),
             name="task-" + task_id, daemon=True,
         )
         thread.start()
         return state
 
-    def _run_task(self, state, provider, model, auto_approve, max_steps):
+    def cancel_task(self, task_id):
+        with self.lock:
+            state = self.tasks.get(task_id)
+        if not state:
+            raise ValueError("Unknown task id.")
+        state.cancel_event.set()
+        state.cancel_all_pending()
+        state.add("notice", message="Cancellation requested.")
+        return {"ok": True, "task_id": task_id}
+
+    def _run_task(self, state, provider, model, auto_approve, max_steps, max_repairs, local_only=False):
         def approver(action, detail, destructive):
+            if state.cancel_event.is_set():
+                return False
             rid = uuid.uuid4().hex[:8]
             event = threading.Event()
-            state.pending[rid] = event
-            state.add("approval_request", request_id=rid, action=action, detail=detail, destructive=destructive)
+            state.set_pending(rid, event)
+            state.add("approval_request", request_id=rid, action=action, detail=redact(detail), destructive=destructive)
             ok = event.wait(timeout=900)
-            state.pending.pop(rid, None)
-            allowed = bool(ok and state.approvals.pop(rid, False))
+            state.pop_pending(rid)
+            allowed = bool(ok and state.pop_approval(rid))
             state.add("approval_result", request_id=rid, allowed=allowed)
             return allowed
 
         try:
-            self.memory.update_settings(provider=provider, model=model or "", mode=state.mode,
-                                        auto_approve=auto_approve, max_steps=max_steps)
+            self.memory.update_settings(
+                provider=provider, model=model or "", mode=state.mode,
+                auto_approve=auto_approve, max_steps=max_steps, max_repairs=max_repairs,
+                local_only=local_only,
+            )
         except Exception:
             pass
-        state.add("task_start", task_id=state.id, task=state.prompt, mode=state.mode, provider=provider, model=model)
+        ollama_url = self._ollama_host() if provider == "ollama" else None
+        exec_mode = "local" if providers.is_local_provider(provider, ollama_url) else "cloud"
+        state.add("task_start", task_id=state.id, task=state.prompt, mode=state.mode,
+                  provider=provider, model=model, execution=exec_mode, local_only=local_only)
         try:
             orch = Orchestrator(
                 self.root, provider=provider, model=model, mode=state.mode,
                 approver=approver, auto_approve=auto_approve, max_steps=max_steps,
-                on_event=state.add, stream=True, memory=self.memory, index=self.index,
+                max_repairs=max_repairs, on_event=state.add, stream=True,
+                memory=self.memory, index=self.index, cancel_event=state.cancel_event,
+                base_url=ollama_url, local_only=local_only,
             )
             report = orch.run(state.prompt)
             state.report = report
             state.status = "done"
         except Exception as exc:
-            state.error = "%s: %s" % (type(exc).__name__, exc)
+            state.error = redact("%s: %s" % (type(exc).__name__, exc))
             state.status = "error"
-            state.add("task_error", message=state.error, trace=traceback.format_exc()[-2000:])
+            state.add("task_error", message=state.error, trace=redact(traceback.format_exc()[-2000:]))
         finally:
-            for rid, event in list(state.pending.items()):
-                state.approvals[rid] = False
-                event.set()
+            state.cancel_all_pending()
 
     def run_terminal(self, body):
         command = (body.get("command") or "").strip()
@@ -268,30 +478,68 @@ class App:
         confirm = bool(body.get("confirm"))
         destructive = toolkit.is_destructive(command)
         if destructive and not confirm:
-            return {"needs_confirm": True, "destructive": True, "output": "This command looks destructive. Confirm to run it."}
-        ctx = toolkit.ToolContext(self.root, auto_approve=True,
-                                  approver=(lambda action, detail, d: True) if confirm else None)
-        output = toolkit.run_command(ctx, command, timeout=120)
+            return {
+                "needs_confirm": True, "destructive": True,
+                "output": "This command looks destructive. Confirm to run it.",
+            }
+        ctx = toolkit.ToolContext(
+            self.root, auto_approve=True,
+            approver=(lambda action, detail, d: True) if confirm else None,
+        )
+        output = redact(toolkit.run_command(ctx, command, timeout=120))
         return {"output": output, "needs_confirm": False}
 
     def task_snapshot(self, task_id, since=0):
-        state = self.tasks.get(task_id)
+        with self.lock:
+            state = self.tasks.get(task_id)
         if not state:
             raise ValueError("Unknown task id.")
-        return {
-            "id": state.id, "status": state.status, "error": state.error,
-            "events": state.events_since(since), "last_seq": state.seq,
-            "report": state.report, "mode": state.mode,
-        }
+        return state.snapshot_meta(since)
 
 
-def make_handler(app, quiet=True):
+def _is_same_origin(origin_header, host_header):
+    """Return True if Origin matches Host (CSRF protection)."""
+    if not origin_header:
+        return True
+    parsed = urlparse(origin_header)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    origin_host = (parsed.netloc or "").lower()
+    req_host = (host_header or "").lower()
+    if not origin_host or not req_host:
+        return False
+    return origin_host == req_host
+
+
+def make_handler(app, quiet=True, bound_host="127.0.0.1"):
+    enforce_loopback_host = bound_host in LOOPBACK_HOSTS
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
             if not quiet:
                 super().log_message(fmt, *args)
+
+        def _security_headers(self):
+            self.send_header("x-content-type-options", "nosniff")
+            self.send_header("x-frame-options", "DENY")
+            self.send_header("referrer-policy", "no-referrer")
+            self.send_header("content-security-policy", CSP_HEADER)
+
+        def _check_request_origin(self, is_post=False):
+            host = (self.headers.get("host") or "").strip()
+            if enforce_loopback_host and host:
+                host_only = host.split(":")[0].lower() if not host.startswith("[") else host.split("]")[0].lower() + "]"
+                if host_only not in LOOPBACK_HOSTS:
+                    self.send_json(403, {"error": "Invalid Host header."})
+                    return False
+            if is_post:
+                origin = (self.headers.get("origin") or "").strip()
+                if origin and not _is_same_origin(origin, host):
+                    self.send_json(403, {"error": "Cross-origin POST rejected."})
+                    return False
+            return True
 
         # ---------- responses ----------
         def send_json(self, status, data):
@@ -300,6 +548,7 @@ def make_handler(app, quiet=True):
             self.send_header("content-type", "application/json; charset=utf-8")
             self.send_header("content-length", str(len(body)))
             self.send_header("cache-control", "no-store")
+            self._security_headers()
             self.end_headers()
             self.wfile.write(body)
 
@@ -308,15 +557,19 @@ def make_handler(app, quiet=True):
             self.send_header("content-type", ctype)
             self.send_header("content-length", str(len(body)))
             self.send_header("cache-control", "no-store")
+            self._security_headers()
             self.end_headers()
             self.wfile.write(body)
 
         def read_json(self):
+            ctype = (self.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if ctype and ctype != "application/json":
+                raise ValueError("Content-Type must be application/json.")
             try:
                 length = int(self.headers.get("content-length") or 0)
             except ValueError:
                 length = 0
-            if length > MAX_BODY:
+            if length < 0 or length > MAX_BODY:
                 raise ValueError("Request body is too large.")
             raw = self.rfile.read(length) if length else b"{}"
             try:
@@ -347,12 +600,15 @@ def make_handler(app, quiet=True):
 
         # ---------- routes ----------
         def do_GET(self):
+            if not self._check_request_origin(is_post=False):
+                return
             parsed = urlparse(self.path)
             route = parsed.path
             try:
                 if route == "/favicon.ico":
                     self.send_response(204)
                     self.send_header("content-length", "0")
+                    self._security_headers()
                     self.end_headers()
                     return
                 if route in ("/", "/index.html"):
@@ -372,14 +628,78 @@ def make_handler(app, quiet=True):
                     provider = (self.query().get("provider") or ["auto"])[0]
                     provider = providers.resolve_provider(provider)
                     return self.send_json(200, {"provider": provider, "models": app.list_models(provider)})
+                if route == "/api/hardware":
+                    hw = hardware.detect_hardware(app.root)
+                    return self.send_json(200, {"hardware": hw, "recommendations": hardware.recommend_for_hardware(hw)})
+                if route == "/api/ollama/status":
+                    host = (self.query().get("host") or [""])[0].strip() or None
+                    return self.send_json(200, ollama_client.status(app._ollama_host(host)))
+                if route == "/api/ollama/models":
+                    host = (self.query().get("host") or [""])[0].strip() or None
+                    try:
+                        return self.send_json(200, app.ollama_models_detail(host))
+                    except Exception as exc:
+                        return self.send_json(503, {"error": ollama_client.friendly_error(exc, app._ollama_host(host)), "models": [], "running": []})
+                if route == "/api/ollama/running":
+                    host = (self.query().get("host") or [""])[0].strip() or None
+                    try:
+                        return self.send_json(200, {"running": ollama_client.list_running(app._ollama_host(host))})
+                    except Exception as exc:
+                        return self.send_json(503, {"error": ollama_client.friendly_error(exc, app._ollama_host(host)), "running": []})
+                if route == "/api/ollama/show":
+                    name = (self.query().get("name") or [""])[0].strip()
+                    if not name:
+                        raise ValueError("Missing model name.")
+                    host = (self.query().get("host") or [""])[0].strip() or None
+                    try:
+                        return self.send_json(200, ollama_client.show_model(name, base_url=app._ollama_host(host)))
+                    except ollama_client.OllamaError as exc:
+                        raise ValueError(str(exc))
+                if route == "/api/ollama/pull":
+                    job_id = (self.query().get("id") or [""])[0].strip()
+                    with app.lock:
+                        job = app.pulls.get(job_id)
+                    if not job:
+                        raise ValueError("Unknown pull job id.")
+                    return self.send_json(200, job.snapshot())
                 if route == "/api/search":
                     q = (self.query().get("q") or [""])[0].strip()
                     if not q:
                         raise ValueError("Missing query.")
-                    return self.send_json(200, {"results": app.index.search_text(q, limit=10)})
+                    return self.send_json(200, {
+                        "results": app.index.search_text(q, limit=10),
+                        "matches": [
+                            {"path": rel, "score": round(score, 2), "matched": matched[:8]}
+                            for rel, score, matched in app.index.score_files(q, limit=10)
+                        ],
+                    })
+                if route == "/api/index":
+                    return self.send_json(200, app.index_overview())
+                if route == "/api/impact":
+                    rel = (self.query().get("path") or [""])[0].strip()
+                    if not rel:
+                        raise ValueError("Missing path.")
+                    app.safe_path(rel)
+                    return self.send_json(200, app.index.impact_of([rel]))
+                if route == "/api/memory":
+                    return self.send_json(200, {
+                        "notes": dict(app.memory.data.get("notes") or {}),
+                        "architecture": app.memory.get_architecture(),
+                        "preferences": dict(app.memory.data.get("preferences") or {}),
+                        "stats": app.memory.stats(),
+                    })
+                if route == "/api/stats":
+                    return self.send_json(200, {
+                        "index": app.index.summary(),
+                        "cache": providers.CACHE.stats(),
+                        "memory": app.memory.stats(),
+                        "version": version.__version__,
+                    })
                 if route == "/api/tasks":
-                    return self.send_json(200, {"tasks": app.memory.recent_tasks(30),
-                                                "notes": app.memory.notes_text()})
+                    return self.send_json(200, {
+                        "tasks": app.memory.recent_tasks(30),
+                        "notes": app.memory.notes_text(),
+                    })
                 if route == "/api/task":
                     q = self.query()
                     task_id = (q.get("id") or [""])[0]
@@ -390,28 +710,33 @@ def make_handler(app, quiet=True):
                     return self.send_json(200, app.task_snapshot(task_id, since))
                 self.send_json(404, {"error": "Not found"})
             except ValueError as exc:
-                self.send_json(400, {"error": str(exc)})
+                self.send_json(400, {"error": redact(str(exc))})
             except Exception as exc:
-                self.send_json(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+                self.send_json(500, {"error": redact("%s: %s" % (type(exc).__name__, exc))})
 
         def do_POST(self):
+            if not self._check_request_origin(is_post=True):
+                return
             route = urlparse(self.path).path
             try:
                 body = self.read_json()
                 if route == "/api/chat":
                     state = app.start_task(body)
                     return self.send_json(200, {"task_id": state.id, "mode": state.mode})
+                if route == "/api/cancel":
+                    task_id = str(body.get("task_id") or "")
+                    if not task_id:
+                        raise ValueError("Missing task_id.")
+                    return self.send_json(200, app.cancel_task(task_id))
                 if route == "/api/approve":
                     task_id = body.get("task_id") or ""
                     rid = body.get("request_id") or ""
-                    state = app.tasks.get(task_id)
+                    with app.lock:
+                        state = app.tasks.get(task_id)
                     if not state:
                         raise ValueError("Unknown task id.")
-                    event = state.pending.get(rid)
-                    if event is None:
+                    if not state.resolve_approval(rid, bool(body.get("allow"))):
                         return self.send_json(200, {"ok": True, "note": "Request already resolved."})
-                    state.approvals[rid] = bool(body.get("allow"))
-                    event.set()
                     return self.send_json(200, {"ok": True})
                 if route == "/api/file":
                     rel = body.get("path") or ""
@@ -420,6 +745,82 @@ def make_handler(app, quiet=True):
                     return self.send_json(200, app.save_file(rel, body.get("content", "")))
                 if route == "/api/terminal":
                     return self.send_json(200, app.run_terminal(body))
+                if route == "/api/memory":
+                    action = str(body.get("action") or "save").strip().lower()
+                    key = str(body.get("key") or "").strip()
+                    value = body.get("value")
+                    if action == "save":
+                        if not key or value is None:
+                            raise ValueError("key and value are required.")
+                        app.memory.set_note(key, str(value))
+                    elif action == "arch":
+                        if not key or value is None:
+                            raise ValueError("key and value are required.")
+                        app.memory.set_architecture(key, str(value))
+                    elif action == "delete":
+                        if not key:
+                            raise ValueError("key is required.")
+                        app.memory.delete_note(key)
+                    else:
+                        raise ValueError("Unsupported memory action.")
+                    return self.send_json(200, {
+                        "ok": True,
+                        "notes": dict(app.memory.data.get("notes") or {}),
+                        "architecture": app.memory.get_architecture(),
+                    })
+                if route == "/api/ollama/pull":
+                    model_name = str(body.get("name") or body.get("model") or "").strip()
+                    if not model_name:
+                        raise ValueError("Missing model name.")
+                    host = str(body.get("host") or "").strip() or None
+                    try:
+                        return self.send_json(200, app.start_pull(model_name, host))
+                    except ollama_client.OllamaError as exc:
+                        raise ValueError(str(exc))
+                if route == "/api/ollama/pull/cancel":
+                    job_id = str(body.get("id") or "").strip()
+                    with app.lock:
+                        job = app.pulls.get(job_id)
+                    if not job:
+                        raise ValueError("Unknown pull job id.")
+                    job.cancel_event.set()
+                    return self.send_json(200, {"ok": True, "id": job_id})
+                if route == "/api/ollama/delete":
+                    model_name = str(body.get("name") or body.get("model") or "").strip()
+                    if not model_name:
+                        raise ValueError("Missing model name.")
+                    if not body.get("confirm"):
+                        return self.send_json(200, {"needs_confirm": True, "name": model_name})
+                    host = str(body.get("host") or "").strip() or None
+                    try:
+                        res = ollama_client.delete_model(model_name, base_url=app._ollama_host(host))
+                        with app._models_lock:
+                            app.models_cache.pop("ollama", None)
+                        return self.send_json(200, res)
+                    except ollama_client.OllamaError as exc:
+                        raise ValueError(str(exc))
+                if route == "/api/ollama/generate":
+                    model_name = str(body.get("model") or "").strip()
+                    prompt = str(body.get("prompt") or "")
+                    if not model_name or not prompt:
+                        raise ValueError("model and prompt are required.")
+                    settings = app.memory.settings
+                    opts = {"num_predict": int(settings.get("ollama_max_tokens") or 1024)}
+                    if settings.get("ollama_temperature") is not None:
+                        opts["temperature"] = float(settings["ollama_temperature"])
+                    if settings.get("ollama_top_p") is not None:
+                        opts["top_p"] = float(settings["ollama_top_p"])
+                    if settings.get("ollama_num_ctx"):
+                        opts["num_ctx"] = int(settings["ollama_num_ctx"])
+                    try:
+                        res = ollama_client.generate(
+                            model_name, prompt, base_url=app._ollama_host(),
+                            options=opts, keep_alive=settings.get("ollama_keep_alive") or None,
+                            timeout=int(settings.get("ollama_timeout") or 300),
+                        )
+                        return self.send_json(200, res)
+                    except ollama_client.OllamaError as exc:
+                        raise ValueError(str(exc))
                 if route == "/api/settings":
                     allowed = {}
                     if "provider" in body:
@@ -437,13 +838,41 @@ def make_handler(app, quiet=True):
                         allowed["auto_approve"] = bool(body["auto_approve"])
                     if "max_steps" in body:
                         allowed["max_steps"] = max(1, min(60, int(body["max_steps"])))
+                    if "max_repairs" in body:
+                        allowed["max_repairs"] = max(0, min(5, int(body["max_repairs"])))
+                    if "ollama_host" in body:
+                        raw_host = str(body["ollama_host"] or "").strip()
+                        if raw_host and not raw_host.startswith(("http://", "https://")):
+                            raw_host = "http://" + raw_host
+                        allowed["ollama_host"] = raw_host[:300]
+                    if "ollama_temperature" in body:
+                        allowed["ollama_temperature"] = max(0.0, min(2.0, float(body["ollama_temperature"])))
+                    if "ollama_top_p" in body:
+                        allowed["ollama_top_p"] = max(0.05, min(1.0, float(body["ollama_top_p"])))
+                    if "ollama_num_ctx" in body:
+                        allowed["ollama_num_ctx"] = max(0, min(131072, int(body["ollama_num_ctx"])))
+                    if "ollama_max_tokens" in body:
+                        allowed["ollama_max_tokens"] = max(128, min(32768, int(body["ollama_max_tokens"])))
+                    if "ollama_timeout" in body:
+                        allowed["ollama_timeout"] = max(30, min(3600, int(body["ollama_timeout"])))
+                    if "ollama_keep_alive" in body:
+                        allowed["ollama_keep_alive"] = str(body["ollama_keep_alive"] or "")[:40]
+                    if "ollama_parallel" in body:
+                        allowed["ollama_parallel"] = max(1, min(8, int(body["ollama_parallel"])))
+                    if "ollama_tool_mode" in body:
+                        tm = str(body["ollama_tool_mode"] or "auto").lower()
+                        if tm not in ("auto", "native", "fallback"):
+                            raise ValueError("ollama_tool_mode must be auto, native, or fallback.")
+                        allowed["ollama_tool_mode"] = tm
+                    if "local_only" in body:
+                        allowed["local_only"] = bool(body["local_only"])
                     settings = app.memory.update_settings(**allowed)
                     return self.send_json(200, {"settings": settings})
                 self.send_json(404, {"error": "Not found"})
             except ValueError as exc:
-                self.send_json(400, {"error": str(exc)})
+                self.send_json(400, {"error": redact(str(exc))})
             except Exception as exc:
-                self.send_json(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+                self.send_json(500, {"error": redact("%s: %s" % (type(exc).__name__, exc))})
 
     return Handler
 
@@ -455,7 +884,7 @@ class ReusableHTTPServer(ThreadingHTTPServer):
 
 def make_server(root=".", host="127.0.0.1", port=8765):
     app = App(root)
-    server = ReusableHTTPServer((host, port), make_handler(app))
+    server = ReusableHTTPServer((host, port), make_handler(app, bound_host=host))
     server.app = app
     return server
 
@@ -488,5 +917,4 @@ def serve(root=".", host="127.0.0.1", port=8765, open_browser=False):
 
 
 if __name__ == "__main__":
-    import sys
     serve(".", "127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 8765)

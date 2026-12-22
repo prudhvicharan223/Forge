@@ -11,9 +11,11 @@ rate-limit handling (Retry-After), and an optional response cache.
 API keys come only from environment variables.
 """
 
+import copy
 import hashlib
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -66,13 +68,25 @@ def load_dotenv(path):
         return
     for line in lines:
         line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
-        value = value.strip().strip('"').strip("'")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+PLACEHOLDER_KEYS = {
+    "MY_ANTHROPIC_API_KEY", "YOUR_API_KEY", "YOUR_OPENAI_API_KEY",
+    "YOUR_GEMINI_API_KEY", "CHANGEME", "REPLACE_ME",
+}
 
 
 def api_key_for(provider):
@@ -80,7 +94,7 @@ def api_key_for(provider):
     if not info:
         return ""
     key = os.environ.get(info["env_key"], "").strip()
-    if key in ("MY_ANTHROPIC_API_KEY", "YOUR_API_KEY"):
+    if key.upper() in PLACEHOLDER_KEYS:
         return ""
     return key
 
@@ -103,8 +117,25 @@ def provider_ready(provider):
     return bool(api_key_for(provider))
 
 
-def resolve_provider(preferred="auto"):
-    """Pick a provider. 'auto' uses the first cloud provider with a key, else Ollama."""
+def is_local_provider(provider, base_url=None):
+    """Return True when prompts stay on the local machine / private LAN."""
+    if provider != "ollama":
+        return False
+    import ollama_client
+    return ollama_client.is_local_host(base_url or base_url_for("ollama"))
+
+
+def resolve_provider(preferred="auto", local_only=False):
+    """Pick a provider. 'auto' uses the first cloud provider with a key, else Ollama.
+
+    When `local_only=True`, cloud providers are never selected.
+    """
+    if local_only:
+        if preferred and preferred not in ("auto", "ollama"):
+            raise ProviderError(
+                "Local-only privacy mode is enabled. Switch off Local-only mode to use %s." % preferred
+            )
+        return "ollama"
     if preferred and preferred != "auto":
         if preferred not in PROVIDERS:
             raise ProviderError("Unknown provider: %s" % preferred)
@@ -118,40 +149,65 @@ def resolve_provider(preferred="auto"):
 # ---------- cache ----------
 
 class ResponseCache:
+    """Thread-safe LRU response cache that returns defensive copies."""
+
     def __init__(self, maxsize=128):
         self.maxsize = maxsize
         self._data = OrderedDict()
+        self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
 
     def get(self, key):
-        if key in self._data:
-            self._data.move_to_end(key)
-            self.hits += 1
-            return self._data[key]
-        self.misses += 1
-        return None
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+                self.hits += 1
+                return copy.deepcopy(self._data[key])
+            self.misses += 1
+            return None
 
     def put(self, key, value):
-        self._data[key] = value
-        self._data.move_to_end(key)
-        while len(self._data) > self.maxsize:
-            self._data.popitem(last=False)
+        with self._lock:
+            self._data[key] = copy.deepcopy(value)
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
 
     def clear(self):
-        self._data.clear()
+        with self._lock:
+            self._data.clear()
+            self.hits = 0
+            self.misses = 0
 
     def stats(self):
-        return {"entries": len(self._data), "hits": self.hits, "misses": self.misses}
+        with self._lock:
+            return {"entries": len(self._data), "hits": self.hits, "misses": self.misses}
 
 
 CACHE = ResponseCache()
 
 
+def _redact_key(message, api_key):
+    if not message:
+        return ""
+    if api_key and len(api_key) >= 8:
+        message = message.replace(api_key, "[REDACTED]")
+    return message
+
+
 # ---------- http ----------
 
-def _clean_http_error(exc):
-    detail = exc.read().decode("utf-8", errors="replace")
+def _clean_http_error(exc, api_key=""):
+    try:
+        detail = exc.read().decode("utf-8", errors="replace")
+    except Exception:
+        detail = ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
     try:
         data = json.loads(detail)
         error = data.get("error", data)
@@ -161,10 +217,10 @@ def _clean_http_error(exc):
             detail = error
     except ValueError:
         pass
-    return "HTTP %d: %s" % (exc.code, detail[:500])
+    return _redact_key("HTTP %d: %s" % (exc.code, detail[:500]), api_key)
 
 
-def _open(url, body, headers, timeout, max_retries=3):
+def _open(url, body, headers, timeout, max_retries=3, api_key=""):
     """Open a URL with retries on rate limits and server errors. Returns the response."""
     base_delay = float(os.environ.get("FORGE_RETRY_BASE", "1"))
     last_error = None
@@ -178,8 +234,8 @@ def _open(url, body, headers, timeout, max_retries=3):
         try:
             return urllib.request.urlopen(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            message = _clean_http_error(exc)
             retry_after = exc.headers.get("retry-after") if exc.headers else None
+            message = _clean_http_error(exc, api_key=api_key)
             if exc.code in RETRY_CODES and attempt < max_retries:
                 wait = base_delay * (2 ** attempt)
                 if retry_after:
@@ -193,7 +249,7 @@ def _open(url, body, headers, timeout, max_retries=3):
             raise ProviderError(message)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
-            last_error = "cannot connect to %s: %s" % (url, reason)
+            last_error = _redact_key("cannot connect to %s: %s" % (url, reason), api_key)
             if attempt < max_retries:
                 time.sleep(base_delay * (2 ** attempt))
                 continue
@@ -247,10 +303,22 @@ def _parse_args(raw):
 
 def _anthropic_messages(messages):
     out = []
+
+    def append_user(blocks):
+        if out and out[-1]["role"] == "user":
+            prev = out[-1]["content"]
+            if isinstance(prev, str):
+                prev = [{"type": "text", "text": prev}]
+            if isinstance(blocks, str):
+                blocks = [{"type": "text", "text": blocks}]
+            out[-1]["content"] = prev + blocks
+        else:
+            out.append({"role": "user", "content": blocks})
+
     for m in messages:
         role = m["role"]
         if role == "user":
-            out.append({"role": "user", "content": m["content"]})
+            append_user(m["content"])
         elif role == "assistant":
             blocks = []
             if m.get("content"):
@@ -259,12 +327,12 @@ def _anthropic_messages(messages):
                 blocks.append({"type": "tool_use", "id": tc["id"], "name": tc["name"], "input": tc["input"]})
             out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
         elif role == "tool_results":
-            out.append({"role": "user", "content": [{
+            append_user([{
                 "type": "tool_result",
                 "tool_use_id": r["id"],
                 "content": r["output"],
                 "is_error": bool(r.get("is_error")),
-            } for r in m["results"]]})
+            } for r in m["results"]])
     return out
 
 
@@ -281,7 +349,7 @@ def _anthropic_complete(api_key, base, model, messages, tools, system, max_token
         body["tools"] = tools
     headers = {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION}
     text_parts, calls, usage = [], [], {"input": 0, "output": 0}
-    with _open(url, body, headers, timeout) as response:
+    with _open(url, body, headers, timeout, api_key=api_key) as response:
         if not on_text:
             data = json.load(response)
             for block in data.get("content", []):
@@ -371,7 +439,7 @@ def _openai_complete(api_key, base, model, messages, tools, system, max_tokens, 
         body["tools"] = _openai_tools(tools)
     headers = {"authorization": "Bearer " + api_key} if api_key else {}
     text_parts, calls, usage = [], [], {"input": 0, "output": 0}
-    with _open(url, body, headers, timeout) as response:
+    with _open(url, body, headers, timeout, api_key=api_key) as response:
         if not on_text:
             data = json.load(response)
             if data.get("error") and not data.get("choices"):
@@ -418,10 +486,17 @@ def _openai_complete(api_key, base, model, messages, tools, system, max_tokens, 
 
 def _gemini_messages(messages):
     contents = []
+
+    def append_user(parts):
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": "user", "parts": list(parts)})
+
     for m in messages:
         role = m["role"]
         if role == "user":
-            contents.append({"role": "user", "parts": [{"text": m["content"]}]})
+            append_user([{"text": m["content"]}])
         elif role == "assistant":
             parts = []
             if m.get("content"):
@@ -434,7 +509,7 @@ def _gemini_messages(messages):
                 "functionResponse": {"name": r["name"], "response": {"result": r["output"]}},
             } for r in m["results"]]
             if parts:
-                contents.append({"role": "user", "parts": parts})
+                append_user(parts)
     return contents
 
 
@@ -483,7 +558,7 @@ def _gemini_complete(api_key, base, model, messages, tools, system, max_tokens, 
                     "input": fc.get("args") or {},
                 })
 
-    with _open(url, body, headers, timeout) as response:
+    with _open(url, body, headers, timeout, api_key=api_key) as response:
         if on_text:
             for chunk in _iter_sse(response):
                 handle_chunk(chunk)
@@ -515,44 +590,73 @@ def _ollama_messages(messages, system):
     return out
 
 
-def _ollama_complete(api_key, base, model, messages, tools, system, max_tokens, on_text, timeout):
-    url = base + "/api/chat"
-    body = {
-        "model": model,
-        "messages": _ollama_messages(messages, system),
-        "stream": bool(on_text),
-        "options": {"num_predict": max_tokens},
-    }
-    if tools:
-        body["tools"] = [{"type": "function", "function": {
-            "name": t["name"], "description": t["description"], "parameters": t["input_schema"],
-        }} for t in tools]
-    headers = {"authorization": "Bearer " + api_key} if api_key else {}
-    text_parts, calls, usage = [], [], {"input": 0, "output": 0}
+def _ollama_complete(api_key, base, model, messages, tools, system, max_tokens, on_text, timeout,
+                     options=None, cancel_event=None):
+    import ollama_client
 
-    def handle_message(data):
-        message = data.get("message") or {}
-        if message.get("content"):
-            text_parts.append(message["content"])
-            if on_text:
-                on_text(message["content"])
-        for call in message.get("tool_calls") or []:
-            fn = call.get("function") or {}
-            calls.append({
-                "id": call.get("id") or "call_%d" % (len(calls) + 1),
-                "name": fn.get("name", ""),
-                "input": _parse_args(fn.get("arguments")),
-            })
-        if data.get("done"):
-            if data.get("prompt_eval_count"):
-                usage["input"] = data["prompt_eval_count"]
-            if data.get("eval_count"):
-                usage["output"] = data["eval_count"]
+    options = dict(options or {})
+    tool_mode = str(options.get("tool_mode") or "auto").lower()
+    use_fallback = bool(tools) and tool_mode == "fallback"
+    keep_alive = options.get("keep_alive")
+    allowed_names = [t["name"] for t in (tools or [])]
 
-    try:
-        with _open(url, body, headers, timeout) as response:
+    def build_options():
+        opts = {"num_predict": max_tokens}
+        if options.get("temperature") is not None:
+            opts["temperature"] = float(options["temperature"])
+        if options.get("top_p") is not None:
+            opts["top_p"] = float(options["top_p"])
+        if options.get("num_ctx") and int(options["num_ctx"]) > 0:
+            opts["num_ctx"] = int(options["num_ctx"])
+        return opts
+
+    def run_once(fallback_mode):
+        eff_system = system or ""
+        if fallback_mode and tools:
+            extra = ollama_client.format_fallback_tool_prompt(tools)
+            eff_system = (eff_system + "\n\n" + extra).strip() if eff_system else extra
+        url = ollama_client.normalize_host(base) + "/api/chat"
+        body = {
+            "model": model,
+            "messages": _ollama_messages(messages, eff_system),
+            "stream": bool(on_text),
+            "options": build_options(),
+        }
+        if keep_alive is not None and keep_alive != "":
+            body["keep_alive"] = keep_alive
+        if tools and not fallback_mode:
+            body["tools"] = [{"type": "function", "function": {
+                "name": t["name"], "description": t["description"], "parameters": t["input_schema"],
+            }} for t in tools]
+        headers = {"authorization": "Bearer " + api_key} if api_key else {}
+        text_parts, calls, usage = [], [], {"input": 0, "output": 0}
+
+        def handle_message(data):
+            if data.get("error"):
+                raise ProviderError(ollama_client.friendly_error(data["error"], base, model))
+            message = data.get("message") or {}
+            if message.get("content"):
+                text_parts.append(message["content"])
+                if on_text:
+                    on_text(message["content"])
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                calls.append({
+                    "id": call.get("id") or "call_%d" % (len(calls) + 1),
+                    "name": fn.get("name", ""),
+                    "input": _parse_args(fn.get("arguments")),
+                })
+            if data.get("done"):
+                if data.get("prompt_eval_count"):
+                    usage["input"] = data["prompt_eval_count"]
+                if data.get("eval_count"):
+                    usage["output"] = data["eval_count"]
+
+        with _open(url, body, headers, timeout, api_key=api_key) as response:
             if on_text:
                 for raw in response:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
@@ -561,25 +665,58 @@ def _ollama_complete(api_key, base, model, messages, tools, system, max_tokens, 
                     except ValueError:
                         continue
             else:
-                handle_message(json.load(response))
+                raw_text = response.read().decode("utf-8", errors="replace").strip()
+                try:
+                    handle_message(json.loads(raw_text) if raw_text else {})
+                except ValueError:
+                    raise ProviderError(ollama_client.friendly_error("malformed response from Ollama", base, model))
+
+        full_text = "".join(text_parts).strip()
+        # Apply structured tool-call fallback when requested OR when model emitted fallback tags
+        if tools and not calls and (fallback_mode or "<tool_call>" in full_text.lower()):
+            cleaned, parsed = ollama_client.parse_tool_calls_from_text(full_text, allowed_names)
+            if parsed:
+                full_text = cleaned
+                calls = parsed
+
+        if on_text and not usage["input"] and not usage["output"]:
+            usage["input"] = _estimate_tokens(json.dumps(_ollama_messages(messages, eff_system)))
+            usage["output"] = _estimate_tokens("".join(text_parts))
+        return {
+            "text": full_text,
+            "tool_calls": calls,
+            "usage": usage,
+            "model": model,
+            "tool_fallback": bool(fallback_mode),
+        }
+
+    try:
+        return run_once(use_fallback)
     except ProviderError as exc:
-        raise ProviderError(
-            "%s. Is Ollama running at %s? Start it with 'ollama serve' and pull a model with 'ollama pull %s'."
-            % (exc, base, model)
-        )
-    if on_text and not usage["input"] and not usage["output"]:
-        usage["input"] = _estimate_tokens(json.dumps(_ollama_messages(messages, system)))
-        usage["output"] = _estimate_tokens("".join(text_parts))
-    return {"text": "".join(text_parts).strip(), "tool_calls": calls, "usage": usage, "model": model}
+        msg_low = str(exc).lower()
+        # Auto-fallback once when a local model rejects native tool calling
+        if tools and not use_fallback and tool_mode == "auto" and (
+            "does not support tools" in msg_low or "tool calling is not supported" in msg_low
+        ):
+            try:
+                return run_once(True)
+            except ProviderError as retry_exc:
+                raise ProviderError(ollama_client.friendly_error(retry_exc, base, model))
+        raise ProviderError(ollama_client.friendly_error(exc, base, model))
 
 
 # ---------- public API ----------
 
 def complete(provider, model=None, messages=None, tools=None, system="", api_key=None,
-             base_url=None, max_tokens=4096, on_text=None, timeout=None, use_cache=False):
+             base_url=None, max_tokens=4096, on_text=None, timeout=None, use_cache=False,
+             provider_options=None, cancel_event=None, local_only=False):
     """Run one model call. `on_text` enables streaming and gets each text piece."""
     if provider not in PROVIDERS:
         raise ProviderError("Unknown provider: %s" % provider)
+    if local_only and provider != "ollama":
+        raise ProviderError(
+            "Local-only privacy mode is enabled. Refusing to send prompts to cloud provider %s." % provider
+        )
     model = model or default_model(provider)
     messages = messages or []
     tools = tools or []
@@ -589,16 +726,21 @@ def complete(provider, model=None, messages=None, tools=None, system="", api_key
         env = PROVIDERS[provider]["env_key"]
         raise ProviderError("Missing %s. Add it to the environment or .env file." % env)
     if timeout is None:
-        timeout = 600 if provider == "ollama" else 180
+        if provider == "ollama" and provider_options and provider_options.get("timeout"):
+            timeout = int(provider_options["timeout"])
+        else:
+            timeout = 600 if provider == "ollama" else 180
 
     cache_key = None
     if use_cache and not on_text:
         digest = hashlib.sha256(json.dumps(
-            [provider, base, model, system, messages, tools, max_tokens], sort_keys=True, ensure_ascii=False
+            [provider, base, model, system, messages, tools, max_tokens, provider_options or {}],
+            sort_keys=True, ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
         cache_key = digest
-        if cache_key in CACHE._data:
-            return CACHE.get(cache_key)
+        cached = CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     if provider == "anthropic":
         reply = _anthropic_complete(key, base, model, messages, tools, system, max_tokens, on_text, timeout)
@@ -607,24 +749,31 @@ def complete(provider, model=None, messages=None, tools=None, system="", api_key
     elif provider == "gemini":
         reply = _gemini_complete(key, base, model, messages, tools, system, max_tokens, on_text, timeout)
     else:
-        timeout = timeout if timeout >= 60 else 60
-        reply = _ollama_complete(key, base, model, messages, tools, system, max_tokens, on_text, timeout)
+        timeout = max(30, int(timeout))
+        reply = _ollama_complete(
+            key, base, model, messages, tools, system, max_tokens, on_text, timeout,
+            options=provider_options, cancel_event=cancel_event,
+        )
 
-    if cache_key:
+    if cache_key and (reply.get("text") or reply.get("tool_calls")):
         CACHE.put(cache_key, reply)
     return reply
 
 
-def list_models(provider, timeout=5):
+def list_models(provider, timeout=5, base_url=None):
     """List model names known to the provider. Returns [] when offline or unauthorized."""
     if provider not in PROVIDERS:
         return []
-    base = base_url_for(provider)
+    if provider == "ollama":
+        try:
+            import ollama_client
+            return sorted({m["name"] for m in ollama_client.list_tags(base_url or base_url_for("ollama"), timeout=timeout)})
+        except Exception:
+            return []
+    base = base_url_for(provider, base_url)
     key = api_key_for(provider)
     url, headers = None, {}
-    if provider == "ollama":
-        url = base + "/api/tags"
-    elif provider == "openai":
+    if provider == "openai":
         url = base + "/models"
         headers = {"authorization": "Bearer " + key}
     elif provider == "anthropic":
