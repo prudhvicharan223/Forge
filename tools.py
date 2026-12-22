@@ -8,18 +8,22 @@ lost: they must be read first, and an original copy is saved in .agent/backups.
 
 import fnmatch
 import html
+import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
@@ -41,15 +45,41 @@ LANGUAGE_BY_EXT = {
 
 READ_ONLY_TOOLS = {
     "list_files", "read_file", "grep", "glob", "search_code", "find_references",
-    "outline", "git_status", "git_diff", "git_log", "fetch_url", "memory",
+    "outline", "change_impact", "git_status", "git_diff", "git_log", "fetch_url", "memory",
 }
 
+PACKAGE_NAME_RX = re.compile(r"^[A-Za-z0-9@._/\[\]<>=!~,:+\-]+$")
+
 DESTRUCTIVE_PATTERNS = [
-    r"\brm\s+-[a-z]*[rf]", r"\bgit\s+reset\s+--hard", r"\bgit\s+push\b.*(\s-f\b|--force)",
-    r"\bgit\s+clean\s+-[a-z]*f", r"\bmkfs\b", r"\bdd\s+if=", r"\bsudo\b", r"\bchmod\s+-R\b",
-    r"\bchown\s+-R\b", r"\bcurl\b[^|]*\|\s*(ba)?sh", r"\bwget\b[^|]*\|\s*(ba)?sh",
-    r"\bDROP\s+(TABLE|DATABASE)\b", r"\bTRUNCATE\s+TABLE\b", r"\bkillall\b",
-    r">\s*/dev/(sd|nvme)", r"\bshutdown\b", r"\breboot\b", r":\(\)\s*\{",
+    r"\brm\s+(-[a-z]*[rf]|--recursive|--force)",
+    r"\brm\s+-[a-z]+\s+-[a-z]*[rf]",
+    r"\bfind\b.*\s(-delete|-exec\s+rm\b)",
+    r"\bshutil\.rmtree\b",
+    r"\b(del|erase)\s+.*(/s|/q)",
+    r"\b(rd|rmdir)\s+.*(/s|/q)",
+    r"\bRemove-Item\b.*-Recurse",
+    r"\bgit\s+reset\s+--hard",
+    r"\bgit\s+push\b.*(\s-f\b|--force|--force-with-lease)",
+    r"\bgit\s+clean\s+-[a-z]*f",
+    r"\bgit\s+branch\s+-D\b",
+    r"\bgit\s+checkout\s+--\s*\.",
+    r"\bgit\s+restore\s+\.",
+    r"\bmkfs(\.\w+)?\b",
+    r"\bdd\s+if=",
+    r"\bsudo\b",
+    r"\bchmod\s+(-R|--recursive)\b",
+    r"\bchown\s+(-R|--recursive)\b",
+    r"\bcurl\b[^|]*\|\s*(ba|z)?sh",
+    r"\bwget\b[^|]*\|\s*(ba|z)?sh",
+    r"\bbase64\b[^|]*\|\s*(ba|z)?sh",
+    r"\b(nc|ncat|netcat)\b.*\s-e\b",
+    r"\bDROP\s+(TABLE|DATABASE|SCHEMA)\b",
+    r"\bTRUNCATE\s+TABLE\b",
+    r"\bkillall\b",
+    r">\s*/dev/(sd|nvme)",
+    r"\bshutdown\b",
+    r"\breboot\b",
+    r":\(\)\s*\{",
 ]
 DESTRUCTIVE_RX = re.compile("|".join(DESTRUCTIVE_PATTERNS), re.IGNORECASE)
 
@@ -253,6 +283,18 @@ TOOLS = [
         },
     },
     {
+        "name": "change_impact",
+        "description": "Analyze which files depend on the given file(s), directly and transitively, so you can predict change impact and pick tests.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File path relative to the repo root."},
+                "max_depth": {"type": "integer", "description": "How many dependency hops to traverse. Defaults to 4."},
+            },
+            "required": ["path"],
+        },
+    },
+    {
         "name": "fetch_url",
         "description": "Fetch a web page (for example documentation) and return its readable text.",
         "input_schema": {
@@ -266,13 +308,13 @@ TOOLS = [
     },
     {
         "name": "memory",
-        "description": "Save or recall long-term project notes and user preferences. Actions: save, recall, list.",
+        "description": "Save or recall long-term project notes, architecture notes, and user preferences. Actions: save, recall, list, search, delete, prefer, arch.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "save, recall, or list."},
-                "key": {"type": "string", "description": "Note name (for save/recall)."},
-                "value": {"type": "string", "description": "Note text (for save)."},
+                "action": {"type": "string", "description": "save, recall, list, search, delete, prefer, or arch."},
+                "key": {"type": "string", "description": "Note name or search query (for save/recall/delete/search/prefer/arch)."},
+                "value": {"type": "string", "description": "Note text (for save/prefer/arch)."},
             },
             "required": ["action"],
         },
@@ -281,7 +323,7 @@ TOOLS = [
 
 
 class ToolContext:
-    """Shared state for tool calls: repo root, approvals, and read tracking."""
+    """Shared state for tool calls: repo root, approvals, read tracking, and observability."""
 
     def __init__(self, root, approver=None, auto_approve=False, index=None, memory=None, on_event=None):
         self.root = Path(root).resolve()
@@ -291,8 +333,12 @@ class ToolContext:
         self.memory = memory
         self.on_event = on_event
         self.read_files = set()
+        self.read_mtimes = {}
         self.changed = set()
         self._backed_up = set()
+        self._lock = threading.RLock()
+        self._tool_stats = {}  # name -> {"calls": int, "errors": int, "ms": float}
+        self._backup_session = time.strftime("%Y%m%d-%H%M%S")
 
     def emit(self, kind, **data):
         if self.on_event:
@@ -300,6 +346,18 @@ class ToolContext:
                 self.on_event(kind, **data)
             except Exception:
                 pass
+
+    def record_stat(self, name, ms, is_error=False):
+        with self._lock:
+            slot = self._tool_stats.setdefault(name, {"calls": 0, "errors": 0, "ms": 0.0})
+            slot["calls"] += 1
+            slot["ms"] += float(ms)
+            if is_error:
+                slot["errors"] += 1
+
+    def tool_stats(self):
+        with self._lock:
+            return {k: dict(v, ms=round(v["ms"], 2)) for k, v in self._tool_stats.items()}
 
     def ask(self, action, detail, destructive=False):
         """Return True when the user allows the action."""
@@ -342,20 +400,63 @@ def _truncate(text, limit=MAX_OUTPUT):
     return text[:half] + "\n... [output truncated %d chars] ...\n" % (len(text) - limit) + text[-half:]
 
 
+def _atomic_write_text(path, content):
+    """Atomically write UTF-8 text via temp file + os.replace so crashes never truncate files."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        if path.exists():
+            try:
+                shutil.copymode(path, tmp_name)
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception:
+        _remove(tmp_name)
+        raise
+
+
 def _backup(ctx, full):
     """Copy the current file to .agent/backups once per session."""
     if not isinstance(ctx, ToolContext) or not full.exists() or not full.is_file():
         return
     rel = _rel(ctx, full)
-    if rel in ctx._backed_up:
-        return
-    ctx._backed_up.add(rel)
+    with ctx._lock:
+        if rel in ctx._backed_up:
+            return
+        ctx._backed_up.add(rel)
+        session = ctx._backup_session
     try:
-        target = ctx.root / ".agent" / "backups" / time.strftime("%Y%m%d-%H%M%S") / rel
+        target = ctx.root / ".agent" / "backups" / session / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(full, target)
     except OSError:
         pass
+
+
+def restore_backup(ctx, rel):
+    """Restore the most recent backup copy of `rel` from .agent/backups."""
+    full = _safe_path(ctx, rel)
+    clean_rel = _rel(ctx, full)
+    backups_dir = ctx.root / ".agent" / "backups"
+    if not backups_dir.is_dir():
+        return "Error: no backups available."
+    candidates = sorted(
+        (d / clean_rel for d in backups_dir.iterdir() if d.is_dir() and (d / clean_rel).is_file()),
+        reverse=True,
+    )
+    if not candidates:
+        return "Error: no backup found for %s." % clean_rel
+    full.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(candidates[0], full)
+    if isinstance(ctx, ToolContext):
+        ctx.changed.add(clean_rel)
+        if ctx.index is not None:
+            ctx.index.invalidate()
+    return "Restored %s from backup %s." % (clean_rel, candidates[0].parent.name)
 
 
 def _walk_files(base, root):
@@ -371,6 +472,33 @@ def _walk_files(base, root):
 
 def language_of(path):
     return LANGUAGE_BY_EXT.get(Path(str(path)).suffix.lower(), "")
+
+
+def _strip_css_comments_and_strings(content):
+    """Strip CSS comments and quoted strings so brace counting ignores literal braces."""
+    out = []
+    i = 0
+    n = len(content)
+    while i < n:
+        ch = content[i]
+        if ch == "/" and i + 1 < n and content[i + 1] == "*":
+            end = content.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        elif ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if content[i] == "\\":
+                    i += 2
+                    continue
+                if content[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def check_syntax_content(path, content):
@@ -394,10 +522,13 @@ def check_syntax_content(path, content):
             proc = subprocess.run(["node", "--check", tmp], capture_output=True, text=True, timeout=20)
             if proc.returncode != 0:
                 return (proc.stderr or proc.stdout).strip()[:800]
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return ""  # Do not block edits if node hangs or fails to spawn
         finally:
             _remove(tmp)
     elif lang == "css":
-        if content.count("{") != content.count("}"):
+        stripped = _strip_css_comments_and_strings(content)
+        if stripped.count("{") != stripped.count("}"):
             return "CSS braces are not balanced"
     return ""
 
@@ -451,26 +582,33 @@ def read_file(ctx, path, start_line=None, end_line=None):
         return "Error: file does not exist: %s" % path
     try:
         data = full.read_bytes()
+        mtime = full.stat().st_mtime
     except OSError as exc:
         return "Error: cannot read %s: %s" % (path, exc)
     if b"\x00" in data[:4096]:
         return "Error: %s looks like a binary file." % path
+    truncated_bytes = len(data) > MAX_SEARCH_BYTES
     text = data[:MAX_SEARCH_BYTES].decode("utf-8", errors="replace")
     if isinstance(ctx, ToolContext):
-        ctx.read_files.add(_rel(ctx, full))
+        rel = _rel(ctx, full)
+        with ctx._lock:
+            ctx.read_files.add(rel)
+            ctx.read_mtimes[rel] = mtime
     lines = text.splitlines()
     total = len(lines)
     start = max(1, int(start_line or 1))
     end = min(total, int(end_line or total))
-    if start > total:
+    if start > total and total > 0:
         return "Error: start_line %d is past end of file (%d lines)" % (start, total)
-    shown = lines[start - 1:end]
+    shown = lines[start - 1:end] if total > 0 else []
     out = ["%6d\t%s" % (start + i, line) for i, line in enumerate(shown)]
     if len(out) > MAX_LINES:
         out = out[:MAX_LINES]
         out.append("... [read stopped at %d lines; ask for a smaller range]" % MAX_LINES)
     elif end < total:
         out.append("... [%d of %d lines shown; use start_line/end_line for more]" % (len(shown), total))
+    if truncated_bytes:
+        out.append("... [file truncated at %d bytes; total size %d bytes]" % (MAX_SEARCH_BYTES, len(data)))
     return "\n".join(out) if out else "(empty file)"
 
 
@@ -515,6 +653,8 @@ def glob_files(ctx, pattern):
 
 
 def write_file(ctx, path, content):
+    if not isinstance(content, str):
+        return "Error: content must be text."
     full = _safe_path(ctx, path)
     if full == ctx.root or full.is_dir():
         return "Error: path is a folder: %s" % path
@@ -526,18 +666,23 @@ def write_file(ctx, path, content):
         return "Error: syntax check failed for %s; file not written: %s" % (rel, error)
     try:
         _backup(ctx, full)
-        full.parent.mkdir(parents=True, exist_ok=True)
-        full.write_text(content, encoding="utf-8")
+        _atomic_write_text(full, content)
+        mtime = full.stat().st_mtime
     except OSError as exc:
         return "Error: cannot write %s: %s" % (rel, exc)
     if isinstance(ctx, ToolContext):
-        ctx.changed.add(rel)
+        with ctx._lock:
+            ctx.changed.add(rel)
+            ctx.read_files.add(rel)
+            ctx.read_mtimes[rel] = mtime
         if ctx.index is not None:
             ctx.index.invalidate()
     return "Wrote %d bytes to %s" % (len(content.encode("utf-8")), rel)
 
 
 def edit_file(ctx, path, old_string, new_string, replace_all=False):
+    if not isinstance(old_string, str) or not isinstance(new_string, str):
+        return "Error: old_string and new_string must be text."
     full = _safe_path(ctx, path)
     rel = _rel(ctx, full)
     if not full.is_file():
@@ -561,11 +706,14 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False):
         return "Error: syntax check failed for %s; file not changed: %s" % (rel, error)
     try:
         _backup(ctx, full)
-        full.write_text(new_text, encoding="utf-8")
+        _atomic_write_text(full, new_text)
+        mtime = full.stat().st_mtime
     except OSError as exc:
         return "Error: cannot write %s: %s" % (rel, exc)
     if isinstance(ctx, ToolContext):
-        ctx.changed.add(rel)
+        with ctx._lock:
+            ctx.changed.add(rel)
+            ctx.read_mtimes[rel] = mtime
         if ctx.index is not None:
             ctx.index.invalidate()
     return "Replaced %d occurrence(s) in %s" % (count if replace_all else 1, rel)
@@ -574,6 +722,8 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False):
 def delete_file(ctx, path):
     full = _safe_path(ctx, path)
     rel = _rel(ctx, full)
+    if full == ctx.root:
+        return "Error: refusing to delete the repo root."
     if not full.is_file():
         return "Error: file does not exist: %s" % path
     if not ctx.ask("delete_file", "Delete %s?" % rel, destructive=True):
@@ -583,7 +733,10 @@ def delete_file(ctx, path):
         full.unlink()
     except OSError as exc:
         return "Error: cannot delete %s: %s" % (rel, exc)
-    ctx.changed.add(rel)
+    with ctx._lock:
+        ctx.changed.add(rel)
+        ctx.read_files.discard(rel)
+        ctx.read_mtimes.pop(rel, None)
     if ctx.index is not None:
         ctx.index.invalidate()
     return "Deleted %s (backup saved in .agent/backups)." % rel
@@ -592,8 +745,12 @@ def delete_file(ctx, path):
 def move_file(ctx, source, target):
     src = _safe_path(ctx, source)
     dst = _safe_path(ctx, target)
+    if src == ctx.root or dst == ctx.root:
+        return "Error: refusing to move the repo root."
     if not src.exists():
         return "Error: source does not exist: %s" % source
+    if src in dst.parents:
+        return "Error: cannot move a folder into itself: %s -> %s" % (source, target)
     if dst.exists():
         return "Error: target already exists: %s" % target
     if not ctx.ask("move_file", "Move %s to %s?" % (_rel(ctx, src), _rel(ctx, dst)), destructive=False):
@@ -604,8 +761,9 @@ def move_file(ctx, source, target):
         shutil.move(str(src), str(dst))
     except OSError as exc:
         return "Error: cannot move: %s" % exc
-    ctx.changed.add(_rel(ctx, src))
-    ctx.changed.add(_rel(ctx, dst))
+    with ctx._lock:
+        ctx.changed.add(_rel(ctx, src))
+        ctx.changed.add(_rel(ctx, dst))
     if ctx.index is not None:
         ctx.index.invalidate()
     return "Moved %s to %s" % (_rel(ctx, src), _rel(ctx, dst))
@@ -617,9 +775,41 @@ def is_destructive(command):
     return bool(DESTRUCTIVE_RX.search(command or ""))
 
 
+def _run_subprocess(cmd, cwd, timeout=120, shell=False):
+    """Run a subprocess with clean process-group termination on timeout."""
+    timeout = max(1, int(timeout))
+    kwargs = {
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "shell": shell,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
+    return proc.returncode, stdout or "", stderr or ""
+
+
 def run_command(ctx, command, timeout=120, approval_extra=None):
-    if not command or not command.strip():
+    if not command or not str(command).strip():
         return "Error: command is empty."
+    command = str(command)
     destructive = is_destructive(command)
     if destructive:
         label = "Run DESTRUCTIVE command"
@@ -628,20 +818,17 @@ def run_command(ctx, command, timeout=120, approval_extra=None):
     if not ctx.ask(label, command, destructive=destructive):
         return "Error: command was not approved. Ask the user how to continue."
     try:
-        proc = subprocess.run(
-            command, shell=True, cwd=str(ctx.root),
-            capture_output=True, text=True, timeout=max(1, int(timeout)),
-        )
+        code, stdout, stderr = _run_subprocess(command, ctx.root, timeout=timeout, shell=True)
     except subprocess.TimeoutExpired:
         return "Error: command timed out after %d seconds." % int(timeout)
     except OSError as exc:
         return "Error: cannot run command: %s" % exc
     parts = []
-    if proc.stdout:
-        parts.append(proc.stdout.rstrip())
-    if proc.stderr:
-        parts.append("[stderr]\n" + proc.stderr.rstrip())
-    parts.append("[exit code %d]" % proc.returncode)
+    if stdout:
+        parts.append(stdout.rstrip())
+    if stderr:
+        parts.append("[stderr]\n" + stderr.rstrip())
+    parts.append("[exit code %d]" % code)
     return _truncate("\n".join(parts))
 
 
@@ -717,52 +904,73 @@ def compile_code(ctx, path):
         "cpp": ["g++", ["-fsyntax-only", str(full)]],
         "go": ["go", ["vet", str(full)]],
     }
-    if lang in checks:
-        tool_name, cmd = checks[lang]
-        if not shutil.which(tool_name):
-            return "OK: %s syntax is not checked here (%s is not installed)." % (rel, tool_name)
-        proc = subprocess.run([tool_name] + cmd, capture_output=True, text=True, timeout=60, cwd=str(ctx.root))
-        if proc.returncode != 0:
-            return "Error: %s failed:\n%s" % (tool_name, _truncate((proc.stderr or proc.stdout).strip()))
-        return "OK: %s passes %s." % (rel, tool_name)
-    if lang == "typescript":
-        if shutil.which("tsc"):
-            proc = subprocess.run(["tsc", "--noEmit", "--skipLibCheck", str(full)], capture_output=True, text=True, timeout=120, cwd=str(ctx.root))
-            if proc.returncode != 0:
-                return "Error: tsc failed:\n" + _truncate((proc.stdout or proc.stderr).strip())
-            return "OK: %s passes tsc." % rel
-        return "OK: TypeScript syntax is not checked here (tsc is not installed)."
-    if lang == "java" and shutil.which("javac"):
-        proc = subprocess.run(["javac", "-d", tempfile.gettempdir(), str(full)], capture_output=True, text=True, timeout=60, cwd=str(ctx.root))
-        if proc.returncode != 0:
-            return "Error: javac failed:\n" + _truncate((proc.stderr or proc.stdout).strip())
-        return "OK: %s passes javac." % rel
-    if lang == "rust":
-        if shutil.which("rustc") and (ctx.root / "Cargo.toml").is_file():
-            proc = subprocess.run(["cargo", "check", "--quiet"], capture_output=True, text=True, timeout=180, cwd=str(ctx.root))
-            if proc.returncode != 0:
-                return "Error: cargo check failed:\n" + _truncate((proc.stderr or proc.stdout).strip())
-            return "OK: cargo check passed."
-        return "OK: %s syntax is not checked here (rustc/cargo is not installed)." % rel
+    try:
+        if lang in checks:
+            tool_name, cmd = checks[lang]
+            if not shutil.which(tool_name):
+                return "OK: %s syntax is not checked here (%s is not installed)." % (rel, tool_name)
+            code, stdout, stderr = _run_subprocess([tool_name] + cmd, ctx.root, timeout=60, shell=False)
+            if code != 0:
+                return "Error: %s failed:\n%s" % (tool_name, _truncate((stderr or stdout).strip()))
+            return "OK: %s passes %s." % (rel, tool_name)
+        if lang == "typescript":
+            if shutil.which("tsc"):
+                code, stdout, stderr = _run_subprocess(["tsc", "--noEmit", "--skipLibCheck", str(full)], ctx.root, timeout=120, shell=False)
+                if code != 0:
+                    return "Error: tsc failed:\n" + _truncate((stdout or stderr).strip())
+                return "OK: %s passes tsc." % rel
+            return "OK: TypeScript syntax is not checked here (tsc is not installed)."
+        if lang == "java" and shutil.which("javac"):
+            with tempfile.TemporaryDirectory(prefix="forge_javac_") as out_dir:
+                code, stdout, stderr = _run_subprocess(["javac", "-d", out_dir, str(full)], ctx.root, timeout=60, shell=False)
+            if code != 0:
+                return "Error: javac failed:\n" + _truncate((stderr or stdout).strip())
+            return "OK: %s passes javac." % rel
+        if lang == "rust":
+            if shutil.which("rustc") and (ctx.root / "Cargo.toml").is_file():
+                code, stdout, stderr = _run_subprocess(["cargo", "check", "--quiet"], ctx.root, timeout=180, shell=False)
+                if code != 0:
+                    return "Error: cargo check failed:\n" + _truncate((stderr or stdout).strip())
+                return "OK: cargo check passed."
+            return "OK: %s syntax is not checked here (rustc/cargo is not installed)." % rel
+    except subprocess.TimeoutExpired:
+        return "Error: compiler check timed out for %s." % rel
+    except OSError as exc:
+        return "Error: compiler check failed for %s: %s" % (rel, exc)
     return "OK: %s syntax check passed." % rel
 
 
 def install_package(ctx, package, manager=None):
-    if not package or not package.strip() or package.startswith("-"):
-        return "Error: bad package name."
+    package = str(package or "").strip()
+    if not package or package.startswith("-") or not PACKAGE_NAME_RX.match(package):
+        return "Error: bad package name. Allowed characters: letters, digits, @._/[]<>=!~,:+-"
     if manager is None:
-        manager = "pip" if (ctx.root / "package.json").exists() is False else "npm"
+        manager = "pip" if not (ctx.root / "package.json").exists() else "npm"
     if manager == "pip":
-        cmd = "%s -m pip install --quiet %s" % (python_command(), package)
+        py_cmd = shlex.split(python_command()) if os.name != "nt" else python_command().split()
+        argv = py_cmd + ["-m", "pip", "install", "--quiet", package]
     elif manager == "npm":
-        cmd = "npm install --silent %s" % package
+        argv = ["npm", "install", "--silent", package]
     elif manager == "npm-dev":
-        cmd = "npm install --save-dev --silent %s" % package
+        argv = ["npm", "install", "--save-dev", "--silent", package]
     else:
         return "Error: unknown manager: %s" % manager
-    if not ctx.ask("Install package", cmd, destructive=False):
+    display_cmd = " ".join(shlex.quote(a) for a in argv)
+    if not ctx.ask("Install package", display_cmd, destructive=False):
         return "Error: user denied the install. Ask the user how to continue."
-    return run_command(ctx, cmd, timeout=240)
+    try:
+        code, stdout, stderr = _run_subprocess(argv, ctx.root, timeout=240, shell=False)
+    except subprocess.TimeoutExpired:
+        return "Error: install timed out after 240 seconds."
+    except OSError as exc:
+        return "Error: cannot run package manager: %s" % exc
+    parts = []
+    if stdout:
+        parts.append(stdout.rstrip())
+    if stderr:
+        parts.append("[stderr]\n" + stderr.rstrip())
+    parts.append("[exit code %d]" % code)
+    return _truncate("\n".join(parts))
 
 
 # ---------- git ----------
@@ -785,10 +993,15 @@ def git_status(ctx):
 
 
 def git_diff(ctx, path=None):
-    args = ["diff", "--stat"] if not path else ["diff", "--stat", "--", path]
-    stat, _ = _git(ctx, args)
-    full, _ = _git(ctx, (["diff"] if not path else ["diff", "--", path]))
-    return _truncate(stat + "\n\n" + full)
+    if path:
+        full = _safe_path(ctx, path)
+        rel = _rel(ctx, full)
+        stat, _ = _git(ctx, ["diff", "--stat", "--", rel])
+        full_diff, _ = _git(ctx, ["diff", "--", rel])
+    else:
+        stat, _ = _git(ctx, ["diff", "--stat"])
+        full_diff, _ = _git(ctx, ["diff"])
+    return _truncate(stat + "\n\n" + full_diff)
 
 
 def git_log(ctx, limit=10):
@@ -833,13 +1046,43 @@ class _TextExtractor(HTMLParser):
             self.parts.append(data)
 
 
-def fetch_url(url, query=None, timeout=20):
+BLOCKED_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata.goog", "100.100.100.200"}
+
+
+def _is_blocked_url(url):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
-        return "Error: only http and https URLs are allowed."
+        return "only http and https URLs are allowed."
+    host = (parsed.hostname or "").lower().strip("[]")
+    if not host:
+        return "URL has no host."
+    if host in BLOCKED_METADATA_HOSTS:
+        return "access to metadata endpoint %s is blocked." % host
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local:
+            return "access to link-local address %s is blocked." % host
+    except ValueError:
+        pass
+    return ""
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        blocked = _is_blocked_url(newurl)
+        if blocked:
+            raise ValueError("Redirect blocked: " + blocked)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_url(url, query=None, timeout=20):
+    blocked = _is_blocked_url(url)
+    if blocked:
+        return "Error: " + blocked
     try:
         request = Request(url, headers={"user-agent": "Mozilla/5.0 (coding-agent)"})
-        with urlopen(request, timeout=timeout) as response:
+        opener = build_opener(_SafeRedirectHandler())
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read(1_500_000)
             ctype = response.headers.get("content-type", "")
     except Exception as exc:
@@ -894,9 +1137,32 @@ def outline(ctx, path=None):
     return index.outline(path)
 
 
+def change_impact(ctx, path, max_depth=4):
+    index = _get_index(ctx)
+    rel = _rel(ctx, _safe_path(ctx, path))
+    impact = index.impact_of([rel], max_depth=max(1, min(10, int(max_depth or 4))))
+    lines = ["Change impact for %s:" % rel]
+    direct = impact.get("direct", [])
+    transitive = impact.get("transitive", [])
+    deps = impact.get("dependencies", [])
+    if deps:
+        lines.append("Depends on: " + ", ".join(deps))
+    if direct:
+        lines.append("Direct dependents (break risk): " + ", ".join(direct))
+    else:
+        lines.append("Direct dependents: (none)")
+    if transitive:
+        lines.append("Transitive dependents: " + ", ".join(transitive))
+    tests = impact.get("affected_tests", [])
+    if tests:
+        lines.append("Likely affected tests: " + ", ".join(tests))
+    return "\n".join(lines)
+
+
 def run_memory(ctx, action, key=None, value=None):
     if ctx.memory is None:
         return "Error: memory is not available in this session."
+    action = str(action or "").strip().lower()
     if action == "save":
         if not key or value is None:
             return "Error: save needs key and value."
@@ -905,67 +1171,135 @@ def run_memory(ctx, action, key=None, value=None):
     if action == "recall":
         if not key:
             return ctx.memory.notes_text()
-        value = ctx.memory.get_note(key)
-        return value if value is not None else "No note named '%s'." % key
+        found = ctx.memory.get_note(key)
+        return found if found is not None else "No note named '%s'." % key
     if action == "list":
         return ctx.memory.notes_text()
-    return "Error: memory action must be save, recall, or list."
+    if action == "delete":
+        if not key:
+            return "Error: delete needs key."
+        return "Deleted note '%s'." % key if ctx.memory.delete_note(key) else "No note named '%s'." % key
+    if action == "search":
+        if not key:
+            return "Error: search needs key (query text)."
+        hits = ctx.memory.search_notes(key)
+        if not hits:
+            return "No matching notes for '%s'." % key
+        return "\n".join("- %s (%.2f): %s" % (k, s, v[:200]) for k, v, s in hits)
+    if action == "prefer":
+        if not key or value is None:
+            return "Error: prefer needs key and value."
+        ctx.memory.set_preference(key, value)
+        return "Saved preference '%s'." % key
+    if action == "arch":
+        if not key:
+            return ctx.memory.architecture_text() or "(no architecture notes)"
+        if value is None:
+            found = ctx.memory.get_architecture(key)
+            return found if found is not None else "No architecture note named '%s'." % key
+        ctx.memory.set_architecture(key, value)
+        return "Saved architecture note '%s'." % key
+    return "Error: memory action must be save, recall, list, search, delete, prefer, or arch."
+
+
+def _req_str(args, key, allow_empty=False):
+    if key not in args:
+        raise KeyError(key)
+    val = args[key]
+    if not isinstance(val, str):
+        raise ValueError("argument '%s' must be a string." % key)
+    if not allow_empty and not val:
+        raise ValueError("argument '%s' must not be empty." % key)
+    return val
+
+
+def _opt_int(args, key, default, low=None, high=None):
+    val = args.get(key)
+    if val is None:
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        raise ValueError("argument '%s' must be an integer." % key)
+    if low is not None:
+        num = max(low, num)
+    if high is not None:
+        num = min(high, num)
+    return num
 
 
 # ---------- dispatch ----------
 
 def execute(name, args, ctx):
-    """Run one tool. `ctx` is a ToolContext (a plain root path also works)."""
+    """Run one tool with argument validation and observability. `ctx` may be a ToolContext or path."""
     if not isinstance(ctx, ToolContext):
         ctx = ToolContext(ctx, auto_approve=True)
-    args = args or {}
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return "Error: tool arguments for %s must be an object." % name
+    started = time.perf_counter()
+    output = ""
     try:
         if name == "list_files":
-            return list_files(ctx, args.get("path", "."), args.get("depth", 3))
-        if name == "read_file":
-            return read_file(ctx, args["path"], args.get("start_line"), args.get("end_line"))
-        if name == "grep":
-            return grep(ctx, args["pattern"], args.get("path", "."), bool(args.get("ignore_case")))
-        if name == "glob":
-            return glob_files(ctx, args["pattern"])
-        if name == "write_file":
-            return write_file(ctx, args["path"], args["content"])
-        if name == "edit_file":
-            return edit_file(ctx, args["path"], args["old_string"], args["new_string"], bool(args.get("replace_all")))
-        if name == "delete_file":
-            return delete_file(ctx, args["path"])
-        if name == "move_file":
-            return move_file(ctx, args["source"], args["target"])
-        if name == "run_command":
-            return run_command(ctx, args["command"], args.get("timeout", 120))
-        if name == "run_tests":
-            return run_tests(ctx, args.get("command"), args.get("timeout", 180))
-        if name == "compile_code":
-            return compile_code(ctx, args["path"])
-        if name == "install_package":
-            return install_package(ctx, args["package"], args.get("manager"))
-        if name == "git_status":
-            return git_status(ctx)
-        if name == "git_diff":
-            return git_diff(ctx, args.get("path"))
-        if name == "git_log":
-            return git_log(ctx, args.get("limit", 10))
-        if name == "git_commit":
-            return git_commit(ctx, args["message"])
-        if name == "search_code":
-            return search_code(ctx, args["query"], args.get("limit", 8))
-        if name == "find_references":
-            return find_references(ctx, args["symbol"])
-        if name == "outline":
-            return outline(ctx, args.get("path"))
-        if name == "fetch_url":
-            return fetch_url(args["url"], args.get("query"))
-        if name == "memory":
-            return run_memory(ctx, args.get("action", ""), args.get("key"), args.get("value"))
-        return "Error: unknown tool: %s" % name
+            output = list_files(ctx, args.get("path", ".") or ".", _opt_int(args, "depth", 3, 1, 12))
+        elif name == "read_file":
+            output = read_file(ctx, _req_str(args, "path"), args.get("start_line"), args.get("end_line"))
+        elif name == "grep":
+            output = grep(ctx, _req_str(args, "pattern"), args.get("path", ".") or ".", bool(args.get("ignore_case")))
+        elif name == "glob":
+            output = glob_files(ctx, _req_str(args, "pattern"))
+        elif name == "write_file":
+            output = write_file(ctx, _req_str(args, "path"), _req_str(args, "content", allow_empty=True))
+        elif name == "edit_file":
+            output = edit_file(
+                ctx, _req_str(args, "path"),
+                _req_str(args, "old_string", allow_empty=True),
+                _req_str(args, "new_string", allow_empty=True),
+                bool(args.get("replace_all")),
+            )
+        elif name == "delete_file":
+            output = delete_file(ctx, _req_str(args, "path"))
+        elif name == "move_file":
+            output = move_file(ctx, _req_str(args, "source"), _req_str(args, "target"))
+        elif name == "run_command":
+            output = run_command(ctx, _req_str(args, "command"), _opt_int(args, "timeout", 120, 1, 600))
+        elif name == "run_tests":
+            output = run_tests(ctx, args.get("command"), _opt_int(args, "timeout", 180, 1, 600))
+        elif name == "compile_code":
+            output = compile_code(ctx, _req_str(args, "path"))
+        elif name == "install_package":
+            output = install_package(ctx, _req_str(args, "package"), args.get("manager"))
+        elif name == "git_status":
+            output = git_status(ctx)
+        elif name == "git_diff":
+            output = git_diff(ctx, args.get("path"))
+        elif name == "git_log":
+            output = git_log(ctx, _opt_int(args, "limit", 10, 1, 200))
+        elif name == "git_commit":
+            output = git_commit(ctx, _req_str(args, "message"))
+        elif name == "search_code":
+            output = search_code(ctx, _req_str(args, "query"), _opt_int(args, "limit", 8, 1, 20))
+        elif name == "find_references":
+            output = find_references(ctx, _req_str(args, "symbol"))
+        elif name == "outline":
+            output = outline(ctx, args.get("path"))
+        elif name == "change_impact":
+            output = change_impact(ctx, _req_str(args, "path"), _opt_int(args, "max_depth", 4, 1, 10))
+        elif name == "fetch_url":
+            output = fetch_url(_req_str(args, "url"), args.get("query"))
+        elif name == "memory":
+            output = run_memory(ctx, args.get("action", ""), args.get("key"), args.get("value"))
+        else:
+            output = "Error: unknown tool: %s" % name
     except KeyError as exc:
-        return "Error: missing argument %s for %s" % (exc, name)
+        output = "Error: missing argument %s for %s" % (exc, name)
     except ValueError as exc:
-        return "Error: %s" % exc
+        output = "Error: %s" % exc
     except Exception as exc:  # keep the agent loop alive on bad tool input
-        return "Error: %s failed: %s" % (name, exc)
+        output = "Error: %s failed: %s" % (name, exc)
+    is_error = isinstance(output, str) and (
+        output.startswith("Error:") or ("[exit code " in output and "[exit code 0]" not in output)
+    )
+    ctx.record_stat(name, (time.perf_counter() - started) * 1000.0, is_error=is_error)
+    return output

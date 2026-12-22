@@ -28,7 +28,7 @@ jobs:
           python-version: "3.12"
 
       - name: Compile check
-        run: python -m compileall -q agent.py providers.py tools.py codebase.py memory.py engine.py orchestrator.py server.py version.py tests
+        run: python -m compileall -q agent.py agent_comm.py hardware.py ollama_client.py providers.py tools.py codebase.py memory.py engine.py orchestrator.py server.py version.py tests
 
       - name: Check web JavaScript syntax
         run: node --check web/app.js
@@ -140,7 +140,7 @@ jobs:
           # Portable zip from source for users who already have Python.
           $portable = "release\portable\Forge-Windows-Portable"
           New-Item -ItemType Directory -Force -Path $portable | Out-Null
-          Copy-Item "agent.py", "providers.py", "tools.py", "codebase.py", "memory.py", "engine.py", "orchestrator.py", "server.py", "version.py", "VERSION", ".env.example" $portable
+          Copy-Item "agent.py", "agent_comm.py", "hardware.py", "ollama_client.py", "providers.py", "tools.py", "codebase.py", "memory.py", "engine.py", "orchestrator.py", "server.py", "version.py", "VERSION", ".env.example" $portable
           Copy-Item "web" "$portable\web" -Recurse
           Copy-Item "packaging\windows\Start-Forge.bat" "$portable\Start-Forge.bat"
           Copy-Item "packaging\windows\README-Windows.txt" "$portable\README-Windows.txt"

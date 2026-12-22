@@ -22,6 +22,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import hardware  # noqa: E402
+import ollama_client  # noqa: E402
 import providers  # noqa: E402
 import version  # noqa: E402
 from orchestrator import Orchestrator  # noqa: E402
@@ -114,15 +116,35 @@ class ConsolePrinter:
             self._line("\n[notice] %s" % data.get("message", ""))
 
 
-def run_once(args, task):
-    approver = make_cli_approver(args.yolo)
-    printer = ConsolePrinter(stream=not args.no_stream)
-    orch = Orchestrator(
+def _build_orchestrator(args, approver, printer):
+    opts = {}
+    if getattr(args, "temperature", None) is not None:
+        opts["temperature"] = args.temperature
+    if getattr(args, "top_p", None) is not None:
+        opts["top_p"] = args.top_p
+    if getattr(args, "num_ctx", None) is not None:
+        opts["num_ctx"] = args.num_ctx
+    if getattr(args, "timeout", None) is not None:
+        opts["timeout"] = args.timeout
+    if getattr(args, "keep_alive", None) is not None:
+        opts["keep_alive"] = args.keep_alive
+    if getattr(args, "tool_mode", None) is not None:
+        opts["tool_mode"] = args.tool_mode
+    base_url = getattr(args, "ollama_host", None) or None
+    local_only = True if getattr(args, "local_only", False) else None
+    return Orchestrator(
         root=args.cwd, provider=args.provider, model=args.model, mode=args.mode,
         approver=approver, auto_approve=args.yolo, max_steps=args.max_steps,
         max_repairs=args.max_repairs, on_event=printer, max_tokens=args.max_tokens,
-        stream=not args.no_stream,
+        stream=not args.no_stream, base_url=base_url, provider_options=opts or None,
+        local_only=local_only,
     )
+
+
+def run_once(args, task):
+    approver = make_cli_approver(args.yolo)
+    printer = ConsolePrinter(stream=not args.no_stream)
+    orch = _build_orchestrator(args, approver, printer)
     report = orch.run(task)
     printer("message", text="")
     print("\n" + "=" * 60)
@@ -137,15 +159,11 @@ def run_once(args, task):
 def interactive(args):
     approver = make_cli_approver(args.yolo)
     printer = ConsolePrinter(stream=not args.no_stream)
-    orch = Orchestrator(
-        root=args.cwd, provider=args.provider, model=args.model, mode=args.mode,
-        approver=approver, auto_approve=args.yolo, max_steps=args.max_steps,
-        max_repairs=args.max_repairs, on_event=printer, max_tokens=args.max_tokens,
-        stream=not args.no_stream,
-    )
-    print("Coding agent ready in %s (%s: %s, mode: %s)" % (orch.root, orch.provider, orch.model, orch.mode))
+    orch = _build_orchestrator(args, approver, printer)
+    print("Coding agent ready in %s (%s: %s, execution: %s, mode: %s)" % (
+        orch.root, orch.provider, orch.model, orch.execution.upper(), orch.mode))
     print("Provider: auto picks a cloud key if set, else Ollama. Change with --provider or .env.")
-    print("Type a task and press Enter. Type 'exit' to quit. Type '/team <task>' or '/solo <task>' to switch mode.\n")
+    print("Commands: /team <task>, /solo <task>, /models, /model <name>, /provider <name>, /ollama, exit.\n")
     while True:
         try:
             line = input("you> ").strip()
@@ -156,6 +174,34 @@ def interactive(args):
             continue
         if line.lower() in ("exit", "quit", "/exit", "/quit"):
             break
+        if line == "/ollama":
+            st = ollama_client.status(args.ollama_host or None)
+            print("Ollama %s | installed=%s running=%s local=%s version=%s models=%d" % (
+                st["url"], st["installed"], st["running"], st["is_local"],
+                st["version"] or "?", st["models_count"]))
+            if st.get("guidance"):
+                print("  " + st["guidance"])
+            continue
+        if line == "/models":
+            names = providers.list_models(orch.provider, base_url=orch.base_url)
+            print("Models for %s: %s" % (orch.provider, ", ".join(names) if names else "(none found)"))
+            continue
+        if line.startswith("/model "):
+            orch.model = line[7:].strip()
+            print("Switched model to: %s" % orch.model)
+            continue
+        if line.startswith("/provider "):
+            target = line[10:].strip()
+            try:
+                resolved = providers.resolve_provider(target, local_only=orch.local_only)
+                orch.provider = resolved
+                orch.model = providers.default_model(resolved)
+                orch.base_url = (args.ollama_host or None) if resolved == "ollama" else None
+                orch.execution = "local" if providers.is_local_provider(resolved, orch.base_url) else "cloud"
+                print("Switched provider to %s (%s, %s)" % (resolved, orch.model, orch.execution.upper()))
+            except providers.ProviderError as exc:
+                print("Error: %s" % exc)
+            continue
         mode = None
         if line.startswith("/team "):
             mode, line = "team", line[6:].strip()
@@ -165,7 +211,7 @@ def interactive(args):
             continue
         try:
             report = orch.run(line, mode=mode)
-            print("\n[Status] %s" % report["status"])
+            print("\n[Status] %s (%s)" % (report["status"], report.get("execution", orch.execution).upper()))
             print(report["report"])
             print()
         except providers.ProviderError as exc:
@@ -184,6 +230,19 @@ def main():
                         help="Model provider. 'auto' uses a cloud key if set, else Ollama.")
     parser.add_argument("--model", default=None, help="Model name. Default depends on the provider.")
     parser.add_argument("--base-url", default=None, help="Override the provider API base URL.")
+    parser.add_argument("--ollama-host", default=None, help="Ollama server URL (default http://localhost:11434).")
+    parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature for local Ollama models.")
+    parser.add_argument("--top-p", type=float, default=None, help="Top-P sampling for local Ollama models.")
+    parser.add_argument("--num-ctx", type=int, default=None, help="Context window (tokens) for local Ollama models.")
+    parser.add_argument("--timeout", type=int, default=None, help="Request timeout in seconds.")
+    parser.add_argument("--keep-alive", default=None, help="Ollama keep_alive duration (e.g. 5m, 0).")
+    parser.add_argument("--tool-mode", choices=["auto", "native", "fallback"], default=None,
+                        help="Ollama tool calling mode. 'auto' falls back cleanly when unsupported.")
+    parser.add_argument("--local-only", action="store_true",
+                        help="Privacy mode: only allow local Ollama execution; block cloud providers.")
+    parser.add_argument("--ollama-status", action="store_true", help="Check Ollama connection and hardware recommendations, then exit.")
+    parser.add_argument("--list-local-models", action="store_true", help="List installed Ollama models and exit.")
+    parser.add_argument("--pull-model", default=None, help="Download an Ollama model and exit.")
     parser.add_argument("--mode", choices=["solo", "team"], default="solo", help="solo: one agent loop. team: multi-agent pipeline.")
     parser.add_argument("--max-steps", type=int, default=25, help="Tool steps per agent task. Default 25.")
     parser.add_argument("--max-repairs", type=int, default=2, help="Automatic repair attempts after a failed check. Default 2.")
@@ -203,10 +262,43 @@ def main():
     exe_dir = Path(sys.executable).resolve().parent if FROZEN else SCRIPT_DIR
     if exe_dir != root:
         providers.load_dotenv(exe_dir / ".env")
+    if args.ollama_host:
+        os.environ["OLLAMA_HOST"] = args.ollama_host
     if args.base_url:
-        provider = providers.resolve_provider(args.provider)
+        provider = providers.resolve_provider(args.provider, local_only=args.local_only)
         env_name = providers.PROVIDERS[provider]["env_base"]
         os.environ[env_name] = args.base_url
+
+    if args.ollama_status:
+        st = ollama_client.status(args.ollama_host or None)
+        hw = hardware.detect_hardware(root)
+        rec = hardware.recommend_for_hardware(hw)
+        print(json.dumps({"ollama": st, "hardware": hw, "recommendations": rec}, indent=2))
+        return 0 if st["running"] else 1
+    if args.list_local_models:
+        try:
+            models = ollama_client.list_tags(args.ollama_host or None)
+            if not models:
+                print("No local Ollama models installed.")
+            for m in models:
+                print("%-30s %10s  %s %s" % (m["name"], m["size_label"], m["family"], m["quantization_level"]))
+            return 0
+        except Exception as exc:
+            print("Error: %s" % ollama_client.friendly_error(exc, args.ollama_host), file=sys.stderr)
+            return 1
+    if args.pull_model:
+        try:
+            def show(ev):
+                print("\r%s: %d%% (%s / %s)   " % (
+                    ev.get("status", ""), ev.get("percent", 0),
+                    ev.get("completed_label", ""), ev.get("total_label", ""),
+                ), end="", flush=True)
+            ollama_client.pull_model(args.pull_model, base_url=args.ollama_host or None, on_progress=show)
+            print("\nDownloaded %s." % args.pull_model)
+            return 0
+        except Exception as exc:
+            print("\nError: %s" % exc, file=sys.stderr)
+            return 1
 
     # A downloaded Forge.exe opens the workspace when it is double-clicked.
     desktop_start = FROZEN and not args.task
