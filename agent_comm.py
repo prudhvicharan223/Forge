@@ -11,9 +11,10 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-# 10 specialized agent roles supported by Forge Team Mode
+# 11 specialized agent roles supported by Forge Team Mode
 SPECIALIST_ROLES = (
     "architect",
+    "planner",
     "developer",
     "frontend",
     "backend",
@@ -113,13 +114,52 @@ def extract_mentioned_files(text):
 
 
 class MessageBus:
-    """Thread-safe structured message bus with conflict detection."""
+    """Thread-safe structured message bus with conflict detection and file reservations."""
 
     def __init__(self, on_message=None):
         self._lock = threading.RLock()
         self._messages = []
         self._conflicts = []
+        self._file_owners = {}  # rel -> owner agent role
         self._on_message = on_message
+
+    def acquire_files(self, owner, files):
+        """Reserve files for exclusive writes by `owner`.
+
+        Returns (granted, denied) lists. Re-entrant for the same owner.
+        """
+        granted = []
+        denied = []
+        owner = str(owner)
+        with self._lock:
+            for rel in files or []:
+                key = str(rel).replace("\\", "/").lstrip("./")
+                if not key:
+                    continue
+                current = self._file_owners.get(key)
+                if current is None or current == owner:
+                    self._file_owners[key] = owner
+                    granted.append(key)
+                else:
+                    denied.append({"file": key, "owner": current})
+        return granted, denied
+
+    def release_files(self, owner, files=None):
+        """Release reserved files held by `owner` (or all if files is None)."""
+        owner = str(owner)
+        with self._lock:
+            if files is None:
+                for key in [k for k, v in self._file_owners.items() if v == owner]:
+                    self._file_owners.pop(key, None)
+                return
+            for rel in files:
+                key = str(rel).replace("\\", "/").lstrip("./")
+                if self._file_owners.get(key) == owner:
+                    self._file_owners.pop(key, None)
+
+    def file_owners(self):
+        with self._lock:
+            return dict(self._file_owners)
 
     def send(self, sender, recipient, kind="info", subject="", body="",
              files=None, severity="info", priority=5):
@@ -234,7 +274,124 @@ def _count_domain_hits(text_low, keywords):
     return hits
 
 
-def analyze_task(task, index=None):
+def _build_subtasks(task, complexity, active_domains, stages, mode="team"):
+    """Build a structured, dependency-linked subtask DAG for progress tracking."""
+    subtasks = []
+    if mode == "team":
+        subtasks.append({
+            "id": "sub-inspect",
+            "title": "Inspect codebase & design architecture",
+            "role": "architect",
+            "depends_on": [],
+            "status": "pending",
+            "complexity": "low" if complexity == "simple" else "medium",
+            "tools": ["list_files", "search_code", "outline", "read_file"],
+        })
+        prev_ids = ["sub-inspect"]
+        if stages:
+            subtasks.append({
+                "id": "sub-plan",
+                "title": "Decompose tasks & define file ownership",
+                "role": "planner",
+                "depends_on": ["sub-inspect"],
+                "status": "pending",
+                "complexity": "low",
+                "tools": ["search_code", "outline", "change_impact"],
+            })
+            prev_ids = ["sub-plan"]
+            for idx, stage in enumerate(stages, 1):
+                stage_ids = []
+                for role in stage:
+                    sid = "sub-%s-%d" % (role, idx)
+                    subtasks.append({
+                        "id": sid,
+                        "title": "Implement %s scope" % role if role != "tester" else "Write & verify automated tests",
+                        "role": role,
+                        "depends_on": list(prev_ids),
+                        "status": "pending",
+                        "complexity": "high" if complexity == "complex" else "medium",
+                        "tools": ["read_file", "edit_file", "write_file", "run_tests"],
+                    })
+                    stage_ids.append(sid)
+                prev_ids = stage_ids
+        else:
+            subtasks.append({
+                "id": "sub-develop",
+                "title": "Implement requested changes",
+                "role": "developer",
+                "depends_on": list(prev_ids),
+                "status": "pending",
+                "complexity": complexity,
+                "tools": ["read_file", "edit_file", "write_file", "compile_code"],
+            })
+            prev_ids = ["sub-develop"]
+        subtasks.append({
+            "id": "sub-verify",
+            "title": "Syntax check & run automated tests",
+            "role": "debugger",
+            "depends_on": list(prev_ids),
+            "status": "pending",
+            "complexity": "medium",
+            "tools": ["compile_code", "run_tests"],
+        })
+        subtasks.append({
+            "id": "sub-review",
+            "title": "Parallel code, security & performance review",
+            "role": "reviewer",
+            "depends_on": ["sub-verify"],
+            "status": "pending",
+            "complexity": "medium",
+            "tools": ["read_file", "grep", "git_diff"],
+        })
+    else:
+        subtasks = [
+            {
+                "id": "sub-develop",
+                "title": "Inspect project & implement changes",
+                "role": "developer",
+                "depends_on": [],
+                "status": "pending",
+                "complexity": complexity,
+                "tools": ["search_code", "read_file", "edit_file", "write_file"],
+            },
+            {
+                "id": "sub-verify",
+                "title": "Compile & run tests (auto-repair on failure)",
+                "role": "debugger",
+                "depends_on": ["sub-develop"],
+                "status": "pending",
+                "complexity": "medium",
+                "tools": ["compile_code", "run_tests"],
+            },
+        ]
+    return subtasks
+
+
+def replan_after_failure(task_plan, failed_subtask_id, error_summary="", attempt=1):
+    """Append a targeted repair subtask when execution or verification fails."""
+    plan = dict(task_plan or {})
+    subtasks = [dict(s) for s in (plan.get("subtasks") or [])]
+    for s in subtasks:
+        if s.get("id") == failed_subtask_id:
+            s["status"] = "failed"
+    repair_id = "sub-repair-%d" % int(attempt)
+    if not any(s.get("id") == repair_id for s in subtasks):
+        short_err = (str(error_summary or "failure").replace("\n", " ").strip())[:100]
+        subtasks.append({
+            "id": repair_id,
+            "title": "Root-cause repair #%d (%s)" % (int(attempt), short_err),
+            "role": "debugger",
+            "depends_on": [failed_subtask_id] if failed_subtask_id else [],
+            "status": "pending",
+            "complexity": "high",
+            "tools": ["read_file", "edit_file", "compile_code", "run_tests"],
+        })
+    plan["subtasks"] = subtasks
+    plan["replanned"] = int(plan.get("replanned", 0)) + 1
+    return plan
+
+
+def analyze_task(task, index=None, mode="team"):
     """Classify task complexity and produce a dependency-aware specialist schedule.
 
     Returns a dict:
@@ -244,6 +401,7 @@ def analyze_task(task, index=None):
         "specialists": [...],          # empty for simple/single-file tasks
         "stages": [[role, ...], ...],  # dependency-ordered parallelizable waves
         "reviews": ["reviewer", "security", "optimizer"],
+        "subtasks": [{id, title, role, depends_on, status, complexity, tools}, ...],
       }
     Simple tasks intentionally return specialists=[] so we never spawn
     unnecessary agents.
@@ -256,14 +414,11 @@ def analyze_task(task, index=None):
         if score > 0:
             domain_scores[domain] = score
 
-    # Pick domains with clear signal
     active_domains = [
         d for d, s in sorted(domain_scores.items(), key=lambda item: -item[1])
         if s >= 1
     ]
 
-    # Decide if the task genuinely benefits from specialized dev agents.
-    # Avoid extra agents for short/simple tasks like "Add a helper function".
     build_domains = [d for d in ("database", "backend", "frontend") if d in domain_scores]
     wants_multi_agent = (
         len(build_domains) >= 2
@@ -279,12 +434,10 @@ def analyze_task(task, index=None):
             "specialists": [],
             "stages": [],
             "reviews": ["reviewer", "security", "optimizer"],
+            "subtasks": _build_subtasks(task, complexity, active_domains, [], mode=mode),
+            "replanned": 0,
         }
 
-    # Build dependency-ordered DAG stages:
-    # Stage 1: database (schema/models must exist first)
-    # Stage 2: backend + frontend (independent once contract/schema is planned)
-    # Stage 3: tester (validates integrated work)
     stages = []
     specialists = []
     if "database" in domain_scores:
@@ -305,6 +458,8 @@ def analyze_task(task, index=None):
         "specialists": specialists,
         "stages": stages,
         "reviews": ["reviewer", "security", "optimizer"],
+        "subtasks": _build_subtasks(task, complexity, active_domains, stages, mode=mode),
+        "replanned": 0,
     }
 
 

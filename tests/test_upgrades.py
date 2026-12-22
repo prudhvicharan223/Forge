@@ -385,9 +385,10 @@ class MultiAgentAndDebuggerTests(unittest.TestCase):
         os.environ["OLLAMA_HOST"] = mock.base
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                # Plan -> DB -> Backend + Frontend -> Tester -> 3 Reviews (with conflict!)
+                # Architect -> Planner -> DB -> Backend + Frontend -> Tester -> 3 Reviews (with conflict!)
                 mock.queue(
                     {"text": "Plan: schema in db.sql, API in api.py, UI in index.html, tests in test_api.py."},
+                    {"text": "Subtasks assigned: DB->db.sql, Backend->api.py, Frontend->index.html, Tester->test_api.py."},
                     {"text": "Created db.sql."},
                     {"text": "Created api.py."},
                     {"text": "Created index.html."},
@@ -407,11 +408,13 @@ class MultiAgentAndDebuggerTests(unittest.TestCase):
                 self.assertEqual(report["status"], "completed")
                 roles = [e["role"] for e in report["logs"]]
                 self.assertEqual(roles[0], "architect")
-                self.assertEqual(roles[1], "database")
-                self.assertEqual(set(roles[2:4]), {"backend", "frontend"})
-                self.assertEqual(roles[4], "tester")
-                self.assertEqual(set(roles[5:]), {"reviewer", "security", "optimizer"})
+                self.assertEqual(roles[1], "planner")
+                self.assertEqual(roles[2], "database")
+                self.assertEqual(set(roles[3:5]), {"backend", "frontend"})
+                self.assertEqual(roles[5], "tester")
+                self.assertEqual(set(roles[6:]), {"reviewer", "security", "optimizer"})
                 self.assertTrue(any(e["kind"] == "agent_message" for e in events))
+                self.assertTrue(any(e["kind"] == "subtask_update" for e in events))
                 self.assertTrue(report["messages"])
         finally:
             mock.close()

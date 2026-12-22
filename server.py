@@ -28,6 +28,7 @@ import difflib
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -206,8 +207,17 @@ class App:
     def _ollama_host(self, override=None):
         return ollama_client.normalize_host(override or self.memory.settings.get("ollama_host") or None)
 
+    def _require_allowed_ollama_host(self, override=None):
+        """Return normalized Ollama host or raise ValueError if public host violates local_only."""
+        url = self._ollama_host(override)
+        if self.memory.settings.get("local_only") and ollama_client.classify_host(url) == "public":
+            raise ValueError(
+                "Local-only mode is enabled: refusing to contact public remote Ollama endpoint %s." % url
+            )
+        return url
+
     def ollama_models_detail(self, base_url=None):
-        url = self._ollama_host(base_url)
+        url = self._require_allowed_ollama_host(base_url)
         models = ollama_client.list_tags(url, timeout=5)
         running_map = {}
         try:
@@ -328,6 +338,19 @@ class App:
             "size": len(data),
         }
 
+    def _parse_diagnostics(self, warning):
+        """Extract structured [{line, message, severity}] diagnostics from check_syntax_content."""
+        if not warning:
+            return []
+        line = None
+        m = re.search(r"\bline\s+(\d+)\b", str(warning), re.IGNORECASE)
+        if m:
+            try:
+                line = int(m.group(1))
+            except ValueError:
+                line = None
+        return [{"line": line, "message": str(warning)[:400], "severity": "error"}]
+
     def save_file(self, rel, content):
         if not isinstance(content, str):
             raise ValueError("Content must be text.")
@@ -344,8 +367,98 @@ class App:
         self.index.invalidate()
         return {
             "saved": True, "path": self.rel(full), "warning": warning,
+            "diagnostics": self._parse_diagnostics(warning),
             "bytes": len(content.encode("utf-8")),
         }
+
+    def format_content(self, rel, content):
+        """Safe offline formatting without external dependencies."""
+        if not isinstance(content, str):
+            raise ValueError("Content must be text.")
+        full = self.safe_path(rel)
+        ext = full.suffix.lower()
+        note = "Trimmed trailing whitespace and normalized newlines."
+        if ext == ".json":
+            try:
+                parsed = json.loads(content)
+                formatted = json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
+                note = "Formatted JSON (2-space indent)."
+            except ValueError as exc:
+                return {"ok": False, "content": content, "error": "Invalid JSON: %s" % exc,
+                        "diagnostics": self._parse_diagnostics(str(exc))}
+        else:
+            lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            formatted = "\n".join(line.rstrip() for line in lines)
+            if formatted and not formatted.endswith("\n"):
+                formatted += "\n"
+        warning = toolkit.check_syntax_content(full, formatted)
+        return {
+            "ok": not bool(warning),
+            "content": formatted,
+            "changed": formatted != content,
+            "note": note,
+            "warning": warning,
+            "diagnostics": self._parse_diagnostics(warning),
+        }
+
+    def git_status(self):
+        """Return structured git branch + changed file list for Code Studio."""
+        ctx = toolkit.ToolContext(self.root, auto_approve=True)
+        try:
+            out, code = toolkit._git(ctx, ["status", "--porcelain", "-b"])
+        except Exception:
+            return {"is_git": False, "branch": "", "files": []}
+        if code != 0 or not out:
+            return {"is_git": False, "branch": "", "files": []}
+        lines = [ln for ln in out.splitlines() if ln.strip() and "(no output)" not in ln]
+        branch = ""
+        files = []
+        for ln in lines:
+            if ln.startswith("## "):
+                branch = ln[3:].split("...")[0].strip()
+                continue
+            if len(ln) >= 4:
+                code_str = ln[:2].strip() or "M"
+                path = ln[3:].strip()
+                if " -> " in path:
+                    path = path.split(" -> ", 1)[1].strip()
+                status_label = (
+                    "untracked" if "?" in code_str else
+                    "added" if "A" in code_str else
+                    "deleted" if "D" in code_str else
+                    "renamed" if "R" in code_str else "modified"
+                )
+                files.append({"path": path, "code": code_str, "status": status_label})
+        return {"is_git": True, "branch": branch, "files": files}
+
+    def workflows(self):
+        """Real engineering workflow templates executed by Forge's Orchestrator."""
+        return [
+            {"id": "explain-codebase", "title": "Explain Codebase", "mode": "solo",
+             "prompt": "Inspect the project structure, entry points, key modules, and architecture. Produce a clear technical overview."},
+            {"id": "generate-project", "title": "Generate Project", "mode": "team",
+             "prompt": "Design and build a complete working project from this specification:\n"},
+            {"id": "implement-feature", "title": "Multi-File Feature", "mode": "team",
+             "prompt": "Implement the following feature cleanly across the required modules, with tests and verification:\n"},
+            {"id": "debug-app", "title": "Debug Issue", "mode": "solo",
+             "prompt": "Reproduce, diagnose the root cause of, and apply the smallest fix for this bug:\n"},
+            {"id": "generate-tests", "title": "Generate & Run Tests", "mode": "solo",
+             "prompt": "Write comprehensive deterministic tests covering normal behavior, edge cases, and error paths, then run them."},
+            {"id": "refactor", "title": "Refactor Code", "mode": "team",
+             "prompt": "Refactor the target module to improve clarity and maintainability while preserving exact public behavior and passing tests:\n"},
+            {"id": "security-review", "title": "Security Audit", "mode": "team",
+             "prompt": "Perform a security audit checking injection, path traversal, SSRF, CSRF, secrets, validation, and approval gates. Report real issues with file and line."},
+            {"id": "optimize-perf", "title": "Optimize Performance", "mode": "team",
+             "prompt": "Identify real algorithmic, I/O, caching, or memory bottlenecks and propose or apply measurable improvements."},
+            {"id": "tech-docs", "title": "Technical Docs", "mode": "solo",
+             "prompt": "Write concise, accurate technical documentation covering architecture, APIs, configuration, and usage based strictly on the real code."},
+            {"id": "analyze-git", "title": "Analyze Git Changes", "mode": "solo",
+             "prompt": "Inspect git status and git diff, summarize what changed, verify behavior, and flag any risks."},
+            {"id": "regression-check", "title": "Regression Check", "mode": "solo",
+             "prompt": "Use change impact analysis and existing tests to identify potential regressions in recent edits."},
+            {"id": "explain-error", "title": "Explain Error & Fix", "mode": "solo",
+             "prompt": "Explain this error/stack trace, identify the likely root cause in the codebase, and suggest a targeted fix:\n"},
+        ]
 
     def list_models(self, provider):
         if provider not in providers.PROVIDERS:
@@ -727,6 +840,10 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                 if route == "/api/diff":
                     rel = (self.query().get("path") or [""])[0].strip() or None
                     return self.send_json(200, app.diff_info(rel))
+                if route == "/api/git/status":
+                    return self.send_json(200, app.git_status())
+                if route == "/api/workflows":
+                    return self.send_json(200, {"workflows": app.workflows()})
                 if route == "/api/models":
                     provider = (self.query().get("provider") or ["auto"])[0]
                     local_only = bool(app.memory.settings.get("local_only", False))
@@ -740,26 +857,29 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     return self.send_json(200, {"hardware": hw, "recommendations": hardware.recommend_for_hardware(hw)})
                 if route == "/api/ollama/status":
                     host = (self.query().get("host") or [""])[0].strip() or None
-                    return self.send_json(200, ollama_client.status(app._ollama_host(host)))
+                    return self.send_json(200, ollama_client.status(app._require_allowed_ollama_host(host)))
                 if route == "/api/ollama/models":
                     host = (self.query().get("host") or [""])[0].strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     try:
-                        return self.send_json(200, app.ollama_models_detail(host))
+                        return self.send_json(200, app.ollama_models_detail(allowed))
                     except Exception as exc:
-                        return self.send_json(503, {"error": ollama_client.friendly_error(exc, app._ollama_host(host)), "models": [], "running": []})
+                        return self.send_json(503, {"error": ollama_client.friendly_error(exc, allowed), "models": [], "running": []})
                 if route == "/api/ollama/running":
                     host = (self.query().get("host") or [""])[0].strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     try:
-                        return self.send_json(200, {"running": ollama_client.list_running(app._ollama_host(host))})
+                        return self.send_json(200, {"running": ollama_client.list_running(allowed)})
                     except Exception as exc:
-                        return self.send_json(503, {"error": ollama_client.friendly_error(exc, app._ollama_host(host)), "running": []})
+                        return self.send_json(503, {"error": ollama_client.friendly_error(exc, allowed), "running": []})
                 if route == "/api/ollama/show":
                     name = (self.query().get("name") or [""])[0].strip()
                     if not name:
                         raise ValueError("Missing model name.")
                     host = (self.query().get("host") or [""])[0].strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     try:
-                        return self.send_json(200, ollama_client.show_model(name, base_url=app._ollama_host(host)))
+                        return self.send_json(200, ollama_client.show_model(name, base_url=allowed))
                     except ollama_client.OllamaError as exc:
                         raise ValueError(str(exc))
                 if route == "/api/ollama/pull":
@@ -850,6 +970,11 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not rel:
                         raise ValueError("Missing path.")
                     return self.send_json(200, app.save_file(rel, body.get("content", "")))
+                if route == "/api/format":
+                    rel = body.get("path") or ""
+                    if not rel:
+                        raise ValueError("Missing path.")
+                    return self.send_json(200, app.format_content(rel, body.get("content", "")))
                 if route == "/api/terminal":
                     return self.send_json(200, app.run_terminal(body))
                 if route == "/api/memory":
@@ -880,8 +1005,9 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not model_name:
                         raise ValueError("Missing model name.")
                     host = str(body.get("host") or "").strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     try:
-                        return self.send_json(200, app.start_pull(model_name, host))
+                        return self.send_json(200, app.start_pull(model_name, allowed))
                     except ollama_client.OllamaError as exc:
                         raise ValueError(str(exc))
                 if route == "/api/ollama/pull/cancel":
@@ -897,11 +1023,12 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not model_name:
                         raise ValueError("Missing model name.")
                     host = str(body.get("host") or "").strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     keep_alive = body.get("keep_alive") if body.get("keep_alive") is not None else (app.memory.settings.get("ollama_keep_alive") or "5m")
                     num_ctx = body.get("num_ctx") if body.get("num_ctx") is not None else (app.memory.settings.get("ollama_num_ctx") or None)
                     try:
                         return self.send_json(200, ollama_client.load_model(
-                            model_name, base_url=app._ollama_host(host), keep_alive=keep_alive, num_ctx=num_ctx
+                            model_name, base_url=allowed, keep_alive=keep_alive, num_ctx=num_ctx
                         ))
                     except ollama_client.OllamaError as exc:
                         raise ValueError(str(exc))
@@ -910,9 +1037,10 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not model_name:
                         raise ValueError("Missing model name.")
                     host = str(body.get("host") or "").strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     try:
                         return self.send_json(200, ollama_client.unload_model(
-                            model_name, base_url=app._ollama_host(host)
+                            model_name, base_url=allowed
                         ))
                     except ollama_client.OllamaError as exc:
                         raise ValueError(str(exc))
@@ -923,8 +1051,9 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not body.get("confirm"):
                         return self.send_json(200, {"needs_confirm": True, "name": model_name})
                     host = str(body.get("host") or "").strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
                     try:
-                        res = ollama_client.delete_model(model_name, base_url=app._ollama_host(host))
+                        res = ollama_client.delete_model(model_name, base_url=allowed)
                         with app._models_lock:
                             app.models_cache.pop("ollama", None)
                         return self.send_json(200, res)
@@ -935,6 +1064,7 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     prompt = str(body.get("prompt") or "")
                     if not model_name or not prompt:
                         raise ValueError("model and prompt are required.")
+                    allowed = app._require_allowed_ollama_host(str(body.get("host") or "").strip() or None)
                     settings = app.memory.settings
                     opts = {"num_predict": int(settings.get("ollama_max_tokens") or 1024)}
                     if settings.get("ollama_temperature") is not None:
@@ -945,7 +1075,7 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                         opts["num_ctx"] = int(settings["ollama_num_ctx"])
                     try:
                         res = ollama_client.generate(
-                            model_name, prompt, base_url=app._ollama_host(),
+                            model_name, prompt, base_url=allowed,
                             options=opts, keep_alive=settings.get("ollama_keep_alive") or None,
                             timeout=int(settings.get("ollama_timeout") or 300),
                         )

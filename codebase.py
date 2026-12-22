@@ -30,6 +30,7 @@ LANG_BY_EXT = {
     ".cjs": "javascript", ".jsx": "javascript", ".ts": "typescript", ".tsx": "typescript",
     ".rs": "rust", ".go": "go", ".sql": "sql", ".html": "html", ".htm": "html",
     ".css": "css", ".json": "json", ".md": "markdown", ".sh": "shell",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".xml": "xml",
 }
 
 TOKEN_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -714,6 +715,45 @@ class CodeIndex:
 
     def relevant_files(self, query, limit=8):
         return [rel for rel, _, _ in self.score_files(query, limit)]
+
+    def relevant_context(self, query, limit=6, max_chars=4000):
+        """Return compact task-focused context (ranked files, key symbols, dependents)."""
+        scored = self.score_files(query, limit=limit)
+        if not scored:
+            return ""
+        files = [rel for rel, _, _ in scored]
+        lines = ["Relevant project context:"]
+        used = len(lines[0])
+        with self._lock:
+            for rel, score, matched in scored:
+                entry = self.files.get(rel) or {}
+                syms = [
+                    ("%s%s" % (s.get("name", ""), s.get("signature", "")))
+                    for s in (entry.get("symbols") or [])[:6]
+                    if s.get("name")
+                ]
+                deps = (entry.get("deps") or [])[:5]
+                part = "- %s (score %.1f" % (rel, score)
+                if matched:
+                    part += ", matched: %s" % ", ".join(matched[:4])
+                part += ")"
+                if syms:
+                    part += " symbols: " + ", ".join(syms)
+                if deps:
+                    part += " | imports: " + ", ".join(deps)
+                if used + len(part) + 1 > max_chars:
+                    break
+                lines.append(part)
+                used += len(part) + 1
+        try:
+            impact = self.impact_of(files[:3], max_depth=1)
+            if impact.get("affected_tests"):
+                extra = "Affected tests: " + ", ".join(impact["affected_tests"][:6])
+                if used + len(extra) + 1 <= max_chars:
+                    lines.append(extra)
+        except Exception:
+            pass
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def search_text(self, query, limit=8):
         results = self.score_files(query, limit)
