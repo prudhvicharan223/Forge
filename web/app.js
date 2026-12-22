@@ -7,6 +7,7 @@
 
   var CORE_AGENTS = [
     { key: "architect", label: "Architect", desc: "Plans system structure, module boundaries, and DAG execution." },
+    { key: "planner", label: "Planner", desc: "Decomposes complex work into ordered subtasks and file ownership." },
     { key: "developer", label: "Developer", desc: "Implements clean, minimal code changes using workspace tools." },
     { key: "frontend", label: "Frontend", desc: "Builds UI markup, styling, interactions, and accessibility." },
     { key: "backend", label: "Backend", desc: "Implements APIs, services, concurrency, and business logic." },
@@ -655,13 +656,27 @@
         appendFeed(vc);
         break;
       case "plan":
-        var pc = el("details", "plan-card");
-        pc.open = true;
-        var label = "Implementation plan";
-        if (ev.task_plan && ev.task_plan.complexity) label += " · " + ev.task_plan.complexity;
-        pc.appendChild(el("summary", "", label));
-        pc.appendChild(el("div", "body", ev.text || ""));
-        appendFeed(pc);
+        if (ev.task_plan) {
+          state.activeTaskPlan = ev.task_plan;
+          renderPlanTracker();
+        }
+        if (ev.text) {
+          var pc = el("details", "plan-card");
+          pc.open = true;
+          var label = "Implementation plan";
+          if (ev.task_plan && ev.task_plan.complexity) label += " · " + ev.task_plan.complexity;
+          pc.appendChild(el("summary", "", label));
+          pc.appendChild(el("div", "body", ev.text));
+          appendFeed(pc);
+        }
+        break;
+      case "subtask_update":
+        if (state.activeTaskPlan && state.activeTaskPlan.subtasks) {
+          state.activeTaskPlan.subtasks.forEach(function (st) {
+            if (st.id === ev.subtask_id) st.status = ev.status;
+          });
+          renderPlanTracker();
+        }
         break;
       case "notice":
         appendFeed(el("div", "system-note", "· " + (ev.message || "")));
@@ -942,6 +957,83 @@
     }).catch(function (err) { toast("Open failed: " + err.message, "err"); });
   }
 
+  function renderPlanTracker() {
+    var box = $("planTracker");
+    var plan = state.activeTaskPlan;
+    if (!box) return;
+    if (!plan || !plan.subtasks || !plan.subtasks.length) { box.hidden = true; return; }
+    box.hidden = false;
+    $("planComplexityChip").textContent = (plan.complexity || "plan") + (plan.replanned ? " · replanned ×" + plan.replanned : "");
+    var done = plan.subtasks.filter(function (s) { return s.status === "completed"; }).length;
+    $("planProgressText").textContent = done + "/" + plan.subtasks.length;
+    var wrap = $("planSteps");
+    wrap.innerHTML = "";
+    plan.subtasks.forEach(function (s) {
+      var chip = el("span", "plan-step " + (s.status || "pending"));
+      chip.title = (s.role ? s.role + ": " : "") + (s.title || s.id);
+      chip.appendChild(el("span", "plan-dot"));
+      chip.appendChild(el("span", "", s.title || s.id));
+      wrap.appendChild(chip);
+    });
+  }
+
+  function loadWorkflows() {
+    var grid = $("workflowsGrid");
+    if (!grid) return;
+    api("/api/workflows").then(function (data) {
+      grid.innerHTML = "";
+      (data.workflows || []).forEach(function (wf) {
+        var b = el("button", "wf-chip");
+        b.type = "button";
+        b.appendChild(el("span", "", wf.title));
+        b.appendChild(el("span", "wf-mode", wf.mode));
+        b.addEventListener("click", function () {
+          state.mode = wf.mode === "team" ? "team" : "solo";
+          document.querySelectorAll(".seg-btn[data-mode]").forEach(function (sb) {
+            sb.classList.toggle("active", sb.getAttribute("data-mode") === state.mode);
+          });
+          $("taskInput").value = wf.prompt;
+          $("taskInput").focus();
+        });
+        grid.appendChild(b);
+      });
+    }).catch(function () {});
+  }
+
+  function loadGitStatus() {
+    var strip = $("gitStatusStrip");
+    if (!strip) return;
+    api("/api/git/status").then(function (data) {
+      if (!data.is_git) { strip.hidden = true; return; }
+      strip.hidden = false;
+      $("gitBranchLabel").textContent = data.branch || "HEAD";
+      var files = data.files || [];
+      $("gitCountChip").textContent = String(files.length);
+      var list = $("gitChangedList");
+      list.innerHTML = "";
+      files.slice(0, 20).forEach(function (f) {
+        var btn = el("button", "git-file-btn");
+        btn.type = "button";
+        btn.appendChild(el("span", "git-code", f.code || "M"));
+        btn.appendChild(el("span", "", f.path));
+        btn.addEventListener("click", function () { openDiffForFile(f.path); });
+        list.appendChild(btn);
+      });
+    }).catch(function () { strip.hidden = true; });
+  }
+
+  function jumpToLine(lineNum) {
+    var ed = $("editor");
+    if (!ed || ed.disabled) return;
+    var target = Math.max(1, parseInt(lineNum, 10) || 1);
+    var lines = ed.value.split("\n");
+    var pos = 0;
+    for (var i = 0; i < Math.min(target - 1, lines.length); i++) pos += lines[i].length + 1;
+    ed.focus();
+    ed.setSelectionRange(pos, pos);
+    updateCursorPos();
+  }
+
   function saveActiveFile() {
     var tab = getTab(state.activeTabPath);
     if (!tab) return;
@@ -955,13 +1047,21 @@
         if (data.warning) {
           banner.hidden = false;
           banner.className = "editor-banner warn";
-          banner.textContent = data.warning;
+          banner.innerHTML = "";
+          banner.appendChild(el("span", "", data.warning));
+          var diag = (data.diagnostics || [])[0];
+          if (diag && diag.line) {
+            var j = el("span", "diag-jump", "Jump to line " + diag.line);
+            j.addEventListener("click", function () { jumpToLine(diag.line); });
+            banner.appendChild(j);
+          }
         } else {
           banner.hidden = false;
           banner.className = "editor-banner ok";
           banner.textContent = "Saved " + tab.path;
           setTimeout(function () { banner.hidden = true; }, 2200);
         }
+        loadGitStatus();
         toast("Saved " + tab.path, "ok");
       }).catch(function (err) { toast("Save failed: " + err.message, "err"); });
   }
@@ -1431,7 +1531,7 @@
       $("rootPath").textContent = data.root_path;
       $("crumbRoot").textContent = data.root;
       $("termCwd").textContent = data.root_path;
-      $("brandVersion").textContent = "v" + (data.version || "1.2.0");
+      $("brandVersion").textContent = "v" + (data.version || "1.3.0");
       $("footerTools").textContent = (data.tool_count || 0) + " tools";
       var scope = data.ollama_host_scope || "localhost";
       var scopeChip = $("endpointScopeChip");
@@ -1622,6 +1722,27 @@
       if (!bar.hidden) { $("findInput").focus(); updateFindCount(); }
     });
     $("findCloseBtn").addEventListener("click", function () { $("findBar").hidden = true; });
+    $("gotoLineBtn").addEventListener("click", function () {
+      var n = window.prompt("Go to line number:");
+      if (n) jumpToLine(n);
+    });
+    $("formatFileBtn").addEventListener("click", function () {
+      var tab = getTab(state.activeTabPath);
+      if (!tab) return;
+      api("/api/format", { method: "POST", body: { path: tab.path, content: $("editor").value } })
+        .then(function (res) {
+          if (res.ok && res.content !== undefined) {
+            $("editor").value = res.content;
+            $("editor").dispatchEvent(new Event("input"));
+            toast(res.note || "Formatted", "ok");
+          } else {
+            toast(res.error || res.warning || "Format failed", "err");
+          }
+        }).catch(function (err) { toast("Format failed: " + err.message, "err"); });
+    });
+    $("gitRefreshBtn").addEventListener("click", loadGitStatus);
+    loadWorkflows();
+    loadGitStatus();
     $("findInput").addEventListener("input", updateFindCount);
     $("findInput").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); findNext(); } });
     $("findNextBtn").addEventListener("click", findNext);
@@ -1802,6 +1923,13 @@
         $("findBar").hidden = false;
         $("findInput").focus();
         updateFindCount();
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "g" && state.view === "code") {
+        ev.preventDefault();
+        var ln = window.prompt("Go to line number:");
+        if (ln) jumpToLine(ln);
+      } else if (ev.shiftKey && ev.altKey && ev.key.toLowerCase() === "f" && state.view === "code") {
+        ev.preventDefault();
+        $("formatFileBtn").click();
       } else if (ev.key === "Escape") {
         closeCmdK();
         $("attachPopover").hidden = true;

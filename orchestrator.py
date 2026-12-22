@@ -20,7 +20,7 @@ from pathlib import Path
 
 import providers
 import tools as toolkit
-from agent_comm import MessageBus, analyze_task, parse_failure_context
+from agent_comm import MessageBus, analyze_task, parse_failure_context, replan_after_failure
 from codebase import CodeIndex
 from engine import READ_ONLY_TOOL_NAMES, AgentLoop, Stats
 from memory import Memory
@@ -29,6 +29,7 @@ EXIT_RX = re.compile(r"\[exit code (\d+)\]")
 
 SPECIALIST_LABELS = {
     "architect": "Architect",
+    "planner": "Planner",
     "developer": "Senior Developer",
     "frontend": "Frontend Developer",
     "backend": "Backend Developer",
@@ -104,6 +105,24 @@ class Orchestrator:
             self.on_event(kind, **data)
         except Exception:
             pass
+
+    def _set_subtask(self, task_plan, subtask_id, status, note=""):
+        if not task_plan:
+            return
+        with self._log_lock:
+            for item in task_plan.get("subtasks") or []:
+                if item.get("id") == subtask_id:
+                    item["status"] = status
+                    if note:
+                        item["note"] = str(note)[:200]
+                    break
+        self.emit("subtask_update", subtask_id=subtask_id, status=status, note=str(note)[:200])
+
+    def _relevant_context(self, task, max_chars=2400):
+        try:
+            return self.index.relevant_context(task, limit=6, max_chars=max_chars)
+        except Exception:
+            return ""
 
     def _tool_event(self, kind, **data):
         if kind == "approval_request":
@@ -209,7 +228,8 @@ class Orchestrator:
         self.emit("verify", **result)
         return result
 
-    def _verify_repair(self, task, total, logs):
+    def _verify_repair(self, task, total, logs, task_plan=None):
+        self._set_subtask(task_plan, "sub-verify", "running")
         check = self.verify()
         attempts = 0
         prior_attempts = []
@@ -218,6 +238,12 @@ class Orchestrator:
             problem = "\n\n".join(check["issues"])[:6000]
             diag = check.get("diagnosis") or parse_failure_context(check["issues"], root=self.root, index=self.index)
             diag_brief = diag.get("brief", "")
+            if task_plan is not None:
+                updated = replan_after_failure(task_plan, "sub-verify", diag_brief or problem[:100], attempt=attempts)
+                task_plan.clear()
+                task_plan.update(updated)
+                self.emit("plan", text="", task_plan=task_plan)
+            self._set_subtask(task_plan, "sub-repair-%d" % attempts, "running")
             self.bus.send(
                 sender="verifier", recipient="debugger", kind="diagnostic",
                 subject="Verification failure (attempt %d)" % attempts,
@@ -248,6 +274,7 @@ class Orchestrator:
                 "\n\n".join(prompt_parts),
                 total, logs, label="debugger #%d" % attempts,
             )
+            self._set_subtask(task_plan, "sub-repair-%d" % attempts, "completed" if dbg_result.get("ok") else "failed")
             prior_attempts.append((dbg_result.get("text") or "no summary")[:240].replace("\n", " "))
             self.bus.send(
                 sender="debugger", recipient="architect", kind="handoff",
@@ -257,19 +284,27 @@ class Orchestrator:
                 severity="info", priority=7,
             )
             check = self.verify()
+        self._set_subtask(task_plan, "sub-verify", "completed" if check["ok"] else "failed")
         check["repairs"] = check.get("repairs", 0) + attempts
         return check
 
     # ---------- solo ----------
     def _run_solo(self, task, total, logs):
-        developer = self._run_loop("developer", task, total, logs)
+        task_plan = analyze_task(task, index=self.index, mode="solo")
+        self.emit("plan", text="", task_plan=task_plan)
+        self._set_subtask(task_plan, "sub-develop", "running")
+        ctx_block = self._relevant_context(task)
+        developer = self._run_loop("developer", task, total, logs, context_block=ctx_block)
+        self._set_subtask(task_plan, "sub-develop", "completed" if developer.get("ok") else "failed", developer.get("reason", ""))
         if not developer.get("ok"):
             reason = developer.get("reason", "")
             if reason == "provider_error":
                 return self._report(task, total, logs, "failed",
-                                    "The model call failed: %s" % developer.get("text", ""), None)
+                                    "The model call failed: %s" % developer.get("text", ""), None,
+                                    task_plan=task_plan)
             if reason == "cancelled":
-                return self._report(task, total, logs, "cancelled", "Task cancelled by user.", None)
+                return self._report(task, total, logs, "cancelled", "Task cancelled by user.", None,
+                                    task_plan=task_plan)
             if reason == "step_limit":
                 note = "Stopped at the step limit. Some work may be incomplete."
             else:
@@ -277,14 +312,15 @@ class Orchestrator:
         else:
             note = ""
         self.emit("phase", name="verify")
-        check = self._verify_repair(task, total, logs)
+        check = self._verify_repair(task, total, logs, task_plan=task_plan)
         if self._is_cancelled():
-            return self._report(task, total, logs, "cancelled", "Task cancelled by user.", check)
+            return self._report(task, total, logs, "cancelled", "Task cancelled by user.", check,
+                                task_plan=task_plan)
         status = "completed" if check["ok"] and developer.get("ok") else "needs_attention"
         summary = developer.get("text", "")
         if note:
             summary = (summary + "\n\n" + note).strip()
-        return self._report(task, total, logs, status, summary, check)
+        return self._report(task, total, logs, status, summary, check, task_plan=task_plan)
 
     def tool_ctx_changelog(self, logs):
         """Short pseudo-conversation for memory (role texts only)."""
@@ -295,13 +331,17 @@ class Orchestrator:
 
     # ---------- team ----------
     def _run_team(self, task, total, logs):
-        task_plan = analyze_task(task, index=self.index)
+        task_plan = analyze_task(task, index=self.index, mode="team")
+        ctx_block = self._relevant_context(task)
         self.emit("phase", name="architect")
+        self._set_subtask(task_plan, "sub-inspect", "running")
         plan_result = self._run_loop(
             "architect", task + "\n\nInspect the project and write the implementation plan.",
             total, logs, max_steps=min(6, self.max_steps), tool_names=READ_ONLY_TOOL_NAMES,
+            context_block=ctx_block,
         )
         plan = plan_result.get("text", "")
+        self._set_subtask(task_plan, "sub-inspect", "completed" if plan_result.get("ok") else "failed")
         if not plan_result.get("ok") and plan_result.get("reason") == "provider_error":
             return self._report(task, total, logs, "failed", "The model call failed: %s" % plan, None,
                                 task_plan=task_plan)
@@ -317,16 +357,19 @@ class Orchestrator:
         self.emit("plan", text=plan, task_plan=task_plan)
 
         # Simple/focused tasks: lean Senior Developer only (never spawn unnecessary agents).
-        # Complex multi-domain tasks: execute dependency-ordered specialist stages.
+        # Complex multi-domain tasks: run Planner + dependency-ordered specialist stages.
         stages = task_plan.get("stages") or []
         if not stages:
             self.emit("phase", name="develop")
+            self._set_subtask(task_plan, "sub-develop", "running")
             dev_prompt = task
             if plan:
                 dev_prompt = "Task:\n%s\n\nImplementation plan from the Architect:\n%s\n\nImplement the task now." % (
                     task, plan[:8000],
                 )
-            developer = self._run_loop("developer", dev_prompt, total, logs, label="developer")
+            developer = self._run_loop("developer", dev_prompt, total, logs, label="developer",
+                                       context_block=ctx_block)
+            self._set_subtask(task_plan, "sub-develop", "completed" if developer.get("ok") else "failed")
             if developer.get("reason") == "provider_error":
                 return self._report(task, total, logs, "failed",
                                     "The model call failed: %s" % developer.get("text", ""), None,
@@ -343,6 +386,26 @@ class Orchestrator:
             )
             primary_summary = developer.get("text", "") or plan
         else:
+            # Explicit Planner decomposition pass for multi-domain tasks
+            self.emit("phase", name="plan")
+            self._set_subtask(task_plan, "sub-plan", "running")
+            planner_res = self._run_loop(
+                "planner",
+                "Task:\n%s\n\nArchitect plan:\n%s\n\nSpecialist stages: %s\n\n"
+                "Break this into concrete subtasks with clear non-overlapping file ownership." % (
+                    task, (plan or "")[:4000], stages,
+                ),
+                total, logs, max_steps=min(4, self.max_steps), tool_names=READ_ONLY_TOOL_NAMES,
+                label="Planner",
+            )
+            self._set_subtask(task_plan, "sub-plan", "completed" if planner_res.get("ok") else "failed")
+            if planner_res.get("text"):
+                self.bus.send(
+                    sender="planner", recipient="all", kind="plan",
+                    subject="Subtask schedule & file ownership",
+                    body=planner_res["text"][:1200],
+                    priority=9,
+                )
             stage_summaries = []
             for idx, stage in enumerate(stages, 1):
                 if self._is_cancelled():
@@ -352,6 +415,8 @@ class Orchestrator:
                 self.emit("phase", name=stage_name, roles=stage)
 
                 def run_specialist(role):
+                    sid = "sub-%s-%d" % (role, idx)
+                    self._set_subtask(task_plan, sid, "running")
                     team_ctx = self.bus.context_for(role, max_chars=1800)
                     sp_prompt = (
                         "Task:\n%s\n\nArchitect plan:\n%s\n\n"
@@ -366,11 +431,23 @@ class Orchestrator:
                     )
                     res = self._run_loop(role, sp_prompt, total, logs,
                                          label=SPECIALIST_LABELS.get(role, role))
+                    touched = self._changed_files()
+                    _granted, denied = self.bus.acquire_files(role, touched)
+                    if denied:
+                        for d in denied:
+                            self.bus.send(
+                                sender="orchestrator", recipient=role, kind="conflict",
+                                subject="Concurrent file ownership notice: %s" % d["file"],
+                                body="%s is currently owned by %s" % (d["file"], d["owner"]),
+                                files=[d["file"]], severity="medium", priority=9,
+                            )
+                    self.bus.release_files(role)
+                    self._set_subtask(task_plan, sid, "completed" if res.get("ok") else "failed")
                     self.bus.send(
                         sender=role, recipient="all", kind="handoff",
                         subject="%s handoff" % SPECIALIST_LABELS.get(role, role),
                         body=(res.get("text") or "")[:800],
-                        files=self._changed_files(),
+                        files=touched,
                         priority=7,
                     )
                     return role, res
@@ -391,13 +468,15 @@ class Orchestrator:
             primary_summary = "\n\n".join(stage_summaries) or plan
 
         self.emit("phase", name="verify")
-        check = self._verify_repair(task, total, logs)
+        check = self._verify_repair(task, total, logs, task_plan=task_plan)
         if self._is_cancelled():
             return self._report(task, total, logs, "cancelled", "Task cancelled by user.", check,
                                 plan=plan, task_plan=task_plan)
 
         self.emit("phase", name="review")
+        self._set_subtask(task_plan, "sub-review", "running")
         reviews = self._run_reviews(task, plan, total, logs)
+        self._set_subtask(task_plan, "sub-review", "completed")
         conflicts = self.bus.detect_conflicts()
         if conflicts:
             self.emit("conflicts", conflicts=conflicts)

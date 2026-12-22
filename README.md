@@ -114,10 +114,30 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
 
 ### Solo mode and Team mode
 
-- **Solo** runs one Developer agent loop, then verification and self-repair.
-- **Team** runs this pipeline:
+- **Solo** runs one Developer agent loop with focused `relevant_context()`, then verification and self-repair (with live `plan` and `subtask_update` tracking).
+- **Team** runs an 11-role dependency-aware pipeline (**Architect**, **Planner**, **Developer**, **Frontend**, **Backend**, **Database**, **Debugger**, **Tester**, **Code Reviewer**, **Security**, **Optimizer**):
   1. **Architect** inspects the project and writes an implementation plan.
-  2. **Developer** implements the task with full tools.
+  2. For complex multi-domain tasks, **Planner** decomposes subtasks with file ownership and stages execute with `MessageBus` file reservations. Simple tasks stay lean with **Senior Developer** only.
+  3. **Verification & Debugger** run syntax checks and tests, replanning (`replan_after_failure`) on failures.
+  4. **Code Reviewer**, **Security**, and **Optimizer** review the changes in parallel.
+
+## v1.3.0 Highlights
+
+- **Strict Local-only privacy**: Classifies Ollama hosts as `localhost`, `private_lan`, or `public`, and blocks **both** cloud providers and public remote Ollama endpoints across `providers.py` and **every** `/api/ollama/*` route in `server.py`.
+- **Hardware-aware Ollama management**: Detects CPU, RAM, disk, NVIDIA, AMD, Apple Silicon, and Intel GPUs, explicitly separating detected hardware from confirmed inference acceleration (`gpu_confirmed_for_inference`). For 16 GB RAM + Intel integrated graphics systems, Forge recommends realistic CPU-first models (`qwen2.5-coder:3b` / `7b` Q4) rather than promising unverified GPU acceleration.
+- **12 built-in Engineering Workflows** (`GET /api/workflows`) directly launching real Solo/Team orchestrator runs.
+- **Code Studio upgrades**: Multi-tab syntax highlighting, Find & Replace (`Ctrl/Cmd+F`), Go to Line (`Ctrl/Cmd+G`), Safe Format (`Shift+Alt+F`, `POST /api/format`), structured syntax diagnostics with Jump-to-Line, Autosave, Unified & Side-by-Side Diff Viewer (`GET /api/diff`), and Explorer Git Status strip (`GET /api/git/status`).
+- **Prompt-injection hardening**: Explicit untrusted-content boundary rules in `engine.BASE_RULES`, alongside Origin/Host CSRF guards, `x-frame-options: DENY`, secret redaction, path traversal protection, and destructive-action approval gates.
+
+## Ollama Setup & Troubleshooting
+
+1. Install Ollama from https://ollama.com/download and start `ollama serve`.
+2. Open **AI Models** in Forge to verify connectivity, inspect hardware recommendations, pull/load/unload models, and toggle **Local Only** mode.
+3. Optional live test against a real local Ollama daemon:
+   ```bash
+   FORGE_TEST_LIVE_OLLAMA=1 python3 -m unittest tests/test_ollama_live.py -v
+   ```
+4. If an endpoint is rejected in Local-only mode, verify `OLLAMA_HOST` / `ollama_host` points to `http://127.0.0.1:11434` (or a private LAN address) rather than a public domain.
   3. **Verify** compiles changed files and runs tests.
   4. **Debugger** repairs failures, up to the repair limit.
   5. **Reviewer**, **Security**, and **Optimizer** review the work in parallel, without editing files.
