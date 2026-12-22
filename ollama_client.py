@@ -52,17 +52,28 @@ def normalize_host(host=None):
     return raw.rstrip("/")
 
 
-def is_local_host(host=None):
-    """Return True when the Ollama URL points to loopback/localhost or a private LAN host."""
+def classify_host(host=None):
+    """Classify an Ollama endpoint as 'localhost', 'private_lan', or 'public'."""
     url = normalize_host(host)
     hostname = (urlparse(url).hostname or "").strip("[]").lower()
     if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
-        return True
+        return "localhost"
     try:
         ip = ipaddress.ip_address(hostname)
-        return ip.is_loopback or ip.is_private or ip.is_link_local
+        if ip.is_loopback:
+            return "localhost"
+        if ip.is_private or ip.is_link_local:
+            return "private_lan"
+        return "public"
     except ValueError:
-        return hostname.endswith(".local")
+        if hostname.endswith(".local"):
+            return "private_lan"
+        return "public"
+
+
+def is_local_host(host=None):
+    """Return True when the Ollama URL points to loopback/localhost or a private LAN host."""
+    return classify_host(host) in ("localhost", "private_lan")
 
 
 def is_installed():
@@ -102,7 +113,15 @@ def _http_json(method, url, body=None, timeout=10):
     req = urllib.request.Request(url, data=data, headers=_auth_headers(), method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace").strip()
-        return json.loads(raw) if raw else {}
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise OllamaError("Malformed JSON response from %s: %s" % (url, exc))
+        if not isinstance(parsed, dict):
+            raise OllamaError("Unexpected non-object JSON response from %s." % url)
+        return parsed
 
 
 def _fmt_bytes(num):
@@ -175,8 +194,11 @@ def list_tags(base_url=None, timeout=5):
     """Return installed models from GET /api/tags with size & family metadata."""
     url = normalize_host(base_url) + "/api/tags"
     data = _http_json("GET", url, timeout=timeout)
+    raw_models = data.get("models")
+    if raw_models is not None and not isinstance(raw_models, list):
+        raise OllamaError("Invalid /api/tags response: 'models' must be a list.")
     out = []
-    for item in data.get("models") or []:
+    for item in raw_models or []:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or item.get("model") or "").strip()
@@ -205,8 +227,11 @@ def list_running(base_url=None, timeout=5):
     """Return currently loaded models from GET /api/ps with CPU/GPU placement."""
     url = normalize_host(base_url) + "/api/ps"
     data = _http_json("GET", url, timeout=timeout)
+    raw_models = data.get("models")
+    if raw_models is not None and not isinstance(raw_models, list):
+        raise OllamaError("Invalid /api/ps response: 'models' must be a list.")
     out = []
-    for item in data.get("models") or []:
+    for item in raw_models or []:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or item.get("model") or "").strip()
@@ -238,12 +263,14 @@ def status(base_url=None, timeout=3):
     """Inspect Ollama installation, server reachability, version, and local privacy."""
     url = normalize_host(base_url)
     installed = is_installed()
-    local = is_local_host(url)
+    scope = classify_host(url)
+    local = scope in ("localhost", "private_lan")
     info = {
         "installed": installed,
         "running": False,
         "url": url,
         "is_local": local,
+        "host_scope": scope,
         "version": "",
         "models_count": 0,
         "running_count": 0,
@@ -338,13 +365,25 @@ def show_model(name, base_url=None, timeout=10):
     return result
 
 
-def cached_supports_tools(name, base_url=None):
-    """Return True, False, or None (unknown) for native tool calling without blocking if cached."""
+def set_cached_supports_tools(name, supports, base_url=None):
+    """Record observed native tool-calling support for a model."""
+    key = (normalize_host(base_url), str(name or "").strip())
+    with _CAP_LOCK:
+        hit = _CAP_CACHE.get(key)
+        entry = dict(hit[1]) if hit else {"name": key[1]}
+        entry["supports_tools"] = bool(supports)
+        _CAP_CACHE[key] = (time.time(), entry)
+
+
+def cached_supports_tools(name, base_url=None, check_cached_only=False):
+    """Return True, False, or None (unknown) for native tool calling."""
     key = (normalize_host(base_url), str(name or "").strip())
     with _CAP_LOCK:
         hit = _CAP_CACHE.get(key)
         if hit and (time.time() - hit[0]) < _CAP_TTL:
             return hit[1].get("supports_tools")
+    if check_cached_only:
+        return None
     try:
         info = show_model(name, base_url=base_url, timeout=3)
         return info.get("supports_tools")
@@ -355,6 +394,50 @@ def cached_supports_tools(name, base_url=None):
 def clear_capability_cache():
     with _CAP_LOCK:
         _CAP_CACHE.clear()
+
+
+def load_model(name, base_url=None, keep_alive="5m", num_ctx=None, timeout=180):
+    """Preload a model into RAM/VRAM via official POST /api/generate (empty prompt)."""
+    clean = validate_model_name(name)
+    url = normalize_host(base_url) + "/api/generate"
+    body = {"model": clean, "prompt": "", "stream": False, "keep_alive": keep_alive}
+    if num_ctx and int(num_ctx) > 0:
+        body["options"] = {"num_ctx": int(num_ctx)}
+    try:
+        data = _http_json("POST", url, body, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise OllamaError(friendly_error(detail or ("HTTP %d" % exc.code), base_url, clean))
+    except Exception as exc:
+        raise OllamaError(friendly_error(exc, base_url, clean))
+    if data.get("error"):
+        raise OllamaError(friendly_error(data["error"], base_url, clean))
+    return {"loaded": True, "name": clean, "keep_alive": keep_alive, "done_reason": str(data.get("done_reason") or "load")}
+
+
+def unload_model(name, base_url=None, timeout=30):
+    """Unload a model from RAM/VRAM via official POST /api/generate (keep_alive=0)."""
+    clean = validate_model_name(name)
+    url = normalize_host(base_url) + "/api/generate"
+    body = {"model": clean, "prompt": "", "stream": False, "keep_alive": 0}
+    try:
+        data = _http_json("POST", url, body, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise OllamaError(friendly_error(detail or ("HTTP %d" % exc.code), base_url, clean))
+    except Exception as exc:
+        raise OllamaError(friendly_error(exc, base_url, clean))
+    if data.get("error"):
+        raise OllamaError(friendly_error(data["error"], base_url, clean))
+    return {"unloaded": True, "name": clean, "done_reason": str(data.get("done_reason") or "unload")}
 
 
 # ---------- model management ----------

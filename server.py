@@ -24,9 +24,11 @@ Binds to 127.0.0.1 by default. API keys stay in environment variables and are
 never sent to the browser. Enforces Origin/Host CSRF guards and security headers.
 """
 
+import difflib
 import json
 import mimetypes
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -279,6 +281,7 @@ class App:
             "root": self.root.name, "root_path": str(self.root),
             "settings": settings, "providers": info,
             "execution_mode": exec_mode,
+            "ollama_host_scope": ollama_client.classify_host(ollama_url),
             "last_stats": (last[0].get("stats") if last else None),
             "tool_count": len(toolkit.TOOLS),
             "version": version.__version__,
@@ -369,12 +372,102 @@ class App:
             "files": self.index.index()[:200],
         }
 
+    def diff_info(self, rel=None):
+        """Return real git diff or before/after comparison using git HEAD or .agent/backups."""
+        if not rel:
+            changed = []
+            unified = ""
+            is_git = False
+            try:
+                proc = subprocess.run(
+                    ["git", "status", "--porcelain"], cwd=str(self.root),
+                    capture_output=True, text=True, timeout=5,
+                )
+                if proc.returncode == 0:
+                    is_git = True
+                    for line in proc.stdout.splitlines():
+                        if len(line) >= 4:
+                            changed.append({"status": line[:2].strip() or "M", "path": line[3:].strip()})
+                    dproc = subprocess.run(
+                        ["git", "diff", "--no-color"], cwd=str(self.root),
+                        capture_output=True, text=True, timeout=8,
+                    )
+                    unified = dproc.stdout[:120000] if dproc.returncode == 0 else ""
+            except Exception:
+                pass
+            if not is_git:
+                bdir = self.root / ".agent" / "backups"
+                if bdir.is_dir():
+                    seen = set()
+                    for p in sorted(bdir.rglob("*"), reverse=True):
+                        if p.is_file():
+                            rel_b = str(p.relative_to(bdir)).replace("\\", "/")
+                            parts = rel_b.split("/", 1)
+                            orig = parts[1] if len(parts) == 2 else rel_b
+                            if orig not in seen and (self.root / orig).is_file():
+                                seen.add(orig)
+                                changed.append({"status": "B", "path": orig})
+                                if len(changed) >= 40:
+                                    break
+            return {"is_git": is_git, "files": changed, "unified": redact(unified)}
+
+        target = self.safe_path(rel)
+        clean_rel = self.rel(target)
+        if not target.is_file():
+            raise ValueError("File not found: %s" % clean_rel)
+        after = target.read_text(encoding="utf-8", errors="replace")[:120000]
+        before = ""
+        source = "new"
+        try:
+            proc = subprocess.run(
+                ["git", "show", "HEAD:" + clean_rel], cwd=str(self.root),
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0:
+                before = proc.stdout[:120000]
+                source = "git"
+        except Exception:
+            pass
+        if source == "new":
+            bdir = self.root / ".agent" / "backups"
+            if bdir.is_dir():
+                cands = sorted(bdir.glob("*/" + clean_rel), reverse=True)
+                if cands and cands[0].is_file():
+                    before = cands[0].read_text(encoding="utf-8", errors="replace")[:120000]
+                    source = "backup"
+        diff_lines = list(difflib.unified_diff(
+            before.splitlines(), after.splitlines(),
+            fromfile="a/" + clean_rel, tofile="b/" + clean_rel, lineterm="",
+        ))
+        return {
+            "path": clean_rel,
+            "source": source,
+            "before": redact(before),
+            "after": redact(after),
+            "unified": redact("\n".join(diff_lines)[:120000]),
+        }
+
     def start_task(self, body):
         message = (body.get("message") or "").strip()
         if not message:
             raise ValueError("Message is empty.")
         if len(message) > 20000:
             raise ValueError("Message is too long.")
+        # Optional workspace file attachments (validated, bounded, secret-redacted)
+        attached = body.get("context_files") or []
+        if isinstance(attached, list) and attached:
+            ctx_parts = []
+            for raw_rel in attached[:6]:
+                try:
+                    p = self.safe_path(str(raw_rel))
+                    if p.is_file() and p.stat().st_size <= 200000:
+                        rel_name = self.rel(p)
+                        snippet = redact(p.read_text(encoding="utf-8", errors="replace")[:12000])
+                        ctx_parts.append("### %s\n```\n%s\n```" % (rel_name, snippet))
+                except Exception:
+                    continue
+            if ctx_parts:
+                message = message + "\n\nAttached workspace files for reference:\n" + "\n\n".join(ctx_parts)
         settings = self.memory.settings
         mode = body.get("mode") or settings.get("mode") or "solo"
         if mode not in ("solo", "team"):
@@ -385,6 +478,13 @@ class App:
             resolved = providers.resolve_provider(provider, local_only=local_only)
         except providers.ProviderError as exc:
             raise ValueError(str(exc))
+        if local_only and resolved == "ollama":
+            target_host = self._ollama_host()
+            if ollama_client.classify_host(target_host) == "public":
+                raise ValueError(
+                    "Local-only privacy mode rejected public remote Ollama endpoint %s. "
+                    "Use localhost or a private LAN address, or disable Local-only mode." % target_host
+                )
         if not providers.provider_ready(resolved):
             env = providers.PROVIDERS[resolved]["env_key"]
             raise ValueError("Provider %s is not configured. Set %s on the server." % (resolved, env))
@@ -624,10 +724,17 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not rel:
                         raise ValueError("Missing path.")
                     return self.send_json(200, app.read_file(rel))
+                if route == "/api/diff":
+                    rel = (self.query().get("path") or [""])[0].strip() or None
+                    return self.send_json(200, app.diff_info(rel))
                 if route == "/api/models":
                     provider = (self.query().get("provider") or ["auto"])[0]
-                    provider = providers.resolve_provider(provider)
-                    return self.send_json(200, {"provider": provider, "models": app.list_models(provider)})
+                    local_only = bool(app.memory.settings.get("local_only", False))
+                    try:
+                        provider = providers.resolve_provider(provider, local_only=local_only)
+                    except providers.ProviderError as exc:
+                        return self.send_json(400, {"error": str(exc)})
+                    return self.send_json(200, {"provider": provider, "models": app.list_models(provider), "local_only": local_only})
                 if route == "/api/hardware":
                     hw = hardware.detect_hardware(app.root)
                     return self.send_json(200, {"hardware": hw, "recommendations": hardware.recommend_for_hardware(hw)})
@@ -785,6 +892,30 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                         raise ValueError("Unknown pull job id.")
                     job.cancel_event.set()
                     return self.send_json(200, {"ok": True, "id": job_id})
+                if route == "/api/ollama/load":
+                    model_name = str(body.get("name") or body.get("model") or "").strip()
+                    if not model_name:
+                        raise ValueError("Missing model name.")
+                    host = str(body.get("host") or "").strip() or None
+                    keep_alive = body.get("keep_alive") if body.get("keep_alive") is not None else (app.memory.settings.get("ollama_keep_alive") or "5m")
+                    num_ctx = body.get("num_ctx") if body.get("num_ctx") is not None else (app.memory.settings.get("ollama_num_ctx") or None)
+                    try:
+                        return self.send_json(200, ollama_client.load_model(
+                            model_name, base_url=app._ollama_host(host), keep_alive=keep_alive, num_ctx=num_ctx
+                        ))
+                    except ollama_client.OllamaError as exc:
+                        raise ValueError(str(exc))
+                if route == "/api/ollama/unload":
+                    model_name = str(body.get("name") or body.get("model") or "").strip()
+                    if not model_name:
+                        raise ValueError("Missing model name.")
+                    host = str(body.get("host") or "").strip() or None
+                    try:
+                        return self.send_json(200, ollama_client.unload_model(
+                            model_name, base_url=app._ollama_host(host)
+                        ))
+                    except ollama_client.OllamaError as exc:
+                        raise ValueError(str(exc))
                 if route == "/api/ollama/delete":
                     model_name = str(body.get("name") or body.get("model") or "").strip()
                     if not model_name:
@@ -866,6 +997,13 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                         allowed["ollama_tool_mode"] = tm
                     if "local_only" in body:
                         allowed["local_only"] = bool(body["local_only"])
+                    eff_local = allowed.get("local_only", bool(app.memory.settings.get("local_only", False)))
+                    eff_host = allowed.get("ollama_host", app.memory.settings.get("ollama_host") or "")
+                    if eff_local and ollama_client.classify_host(eff_host or None) == "public":
+                        raise ValueError(
+                            "Local-only privacy mode rejects public remote Ollama endpoint %s. "
+                            "Use localhost or a private LAN address." % ollama_client.normalize_host(eff_host)
+                        )
                     settings = app.memory.update_settings(**allowed)
                     return self.send_json(200, {"settings": settings})
                 self.send_json(404, {"error": "Not found"})

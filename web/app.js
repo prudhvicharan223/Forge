@@ -1,38 +1,90 @@
-/* Forge workspace UI. Plain JavaScript, no build step, no dependencies. */
+/* Forge — Precision AI Software Engineering Workspace UI.
+   Plain ES5/ES6 JavaScript. Zero external dependencies. Offline-ready. */
 (function () {
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
+
+  var CORE_AGENTS = [
+    { key: "architect", label: "Architect", desc: "Plans system structure, module boundaries, and DAG execution." },
+    { key: "developer", label: "Developer", desc: "Implements clean, minimal code changes using workspace tools." },
+    { key: "frontend", label: "Frontend", desc: "Builds UI markup, styling, interactions, and accessibility." },
+    { key: "backend", label: "Backend", desc: "Implements APIs, services, concurrency, and business logic." },
+    { key: "database", label: "Database", desc: "Designs schemas, migrations, indexing, and query safety." },
+    { key: "debugger", label: "Debugger", desc: "Diagnoses failures and executes root-cause repair loops." },
+    { key: "tester", label: "Tester", desc: "Runs checks, unit tests, and regression verification." },
+    { key: "reviewer", label: "Reviewer", desc: "Audits correctness, edge cases, and maintainability." },
+    { key: "security", label: "Security", desc: "Scans permissions, injection risks, secrets, and paths." },
+    { key: "optimizer", label: "Optimizer", desc: "Reviews complexity, performance, and resource usage." }
+  ];
+
+  var VIEW_LABELS = {
+    workspace: "Workspace",
+    pipeline: "Agent Pipeline",
+    code: "Code Studio",
+    models: "AI Models",
+    intel: "Intelligence",
+    settings: "Settings"
+  };
+
   var state = {
     info: null,
+    view: "workspace",
+    mode: "solo",
     files: [],
     tasks: [],
     taskId: null,
     since: 0,
     polling: false,
-    bubbles: {},
-    agentChips: {},
-    pendingTools: [],
-    phases: [],
-    commMessages: [],
-    conflicts: [],
-    toolCount: 0,
+    running: false,
     taskStartTs: 0,
     elapsedTimer: null,
-    openFile: null,
-    editorDirty: false,
-    activeTab: "chat",
-    running: false,
+    currentPhase: "idle",
+    activeOp: "Idle",
+    // Real live metrics accumulated strictly from backend events
+    tokensIn: 0,
+    tokensOut: 0,
+    totalTokens: 0,
+    latencyMs: 0,
+    modelCtx: 0,
+    agents: {},       // key -> { status, startTs, endTs, ms, tokens, ok, reason }
+    extraAgents: [],  // specialist roles dynamically emitted
+    commMessages: [],
+    conflicts: [],
+    modifiedFiles: [],
+    bubbles: {},
+    pendingTools: [],
+    attachments: [],  // workspace-relative file paths attached to composer
+    // Code Studio
+    openTabs: [],     // [{ path, content, savedContent, dirty }]
+    activeTabPath: null,
+    diffMode: "unified",
+    diffFiles: [],
+    activeDiffPath: null,
     termHistory: [],
-    termHistIdx: -1
+    termHistIdx: -1,
+    // Ollama pull polling
+    pullJobId: null,
+    pullTimer: null,
+    // Command palette
+    cmdkItems: [],
+    cmdkIdx: 0
   };
 
-  // ---------- small helpers ----------
+  // ---------- DOM & API helpers ----------
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
+  }
+
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function api(path, options) {
@@ -50,482 +102,669 @@
     });
   }
 
+  function toast(msg, kind) {
+    var host = $("toastHost");
+    if (!host) return;
+    var node = el("div", "toast" + (kind ? " " + kind : ""), msg);
+    host.appendChild(node);
+    setTimeout(function () {
+      node.style.opacity = "0";
+      setTimeout(function () { node.remove(); }, 200);
+    }, 2800);
+  }
+
   function fmtArgs(args) {
-    var text;
-    try { text = JSON.stringify(args || {}); } catch (e) { text = String(args); }
-    return text.length > 140 ? text.slice(0, 137) + "..." : text;
+    var t;
+    try { t = JSON.stringify(args || {}); } catch (e) { t = String(args); }
+    return t.length > 120 ? t.slice(0, 117) + "…" : t;
+  }
+
+  function fmtDuration(ms) {
+    if (!ms || ms < 0) return "0.0s";
+    return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : Math.round(ms) + "ms";
   }
 
   function scrollFeed() {
-    var feed = $("feed");
-    feed.scrollTop = feed.scrollHeight;
+    var box = $("feedScroll");
+    if (box) box.scrollTop = box.scrollHeight;
   }
 
-  function showTab(name) {
-    state.activeTab = name;
-    document.querySelectorAll(".tab").forEach(function (tab) {
-      tab.classList.toggle("active", tab.dataset.tab === name);
+  function clearEmptyState() {
+    var empty = $("emptyState");
+    if (empty) empty.remove();
+  }
+
+  // ---------- Lightweight Offline Syntax Highlighter ----------
+  function detectLang(path) {
+    var p = String(path || "").toLowerCase();
+    if (/\.py$/.test(p)) return "py";
+    if (/\.(js|mjs|cjs|jsx|ts|tsx)$/.test(p)) return "js";
+    if (/\.json$/.test(p)) return "json";
+    if (/\.(html?|xml|svg)$/.test(p)) return "html";
+    if (/\.css$/.test(p)) return "css";
+    if (/\.(sh|bash|zsh)$/.test(p)) return "sh";
+    if (/\.(ya?ml|toml|ini)$/.test(p)) return "yaml";
+    if (/\.sql$/.test(p)) return "sql";
+    return "plain";
+  }
+
+  function highlightCode(text, path) {
+    var lang = detectLang(path);
+    var src = String(text || "");
+    if (lang === "plain" || src.length > 80000) return escHtml(src) + "\n";
+    var tokens = [];
+    var stash = function (html) {
+      tokens.push(html);
+      return "\u0001" + (tokens.length - 1) + "\u0002";
+    };
+    var out = escHtml(src);
+    if (lang === "py" || lang === "sh" || lang === "yaml") {
+      out = out.replace(/(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|'(?:\\.|[^'\\])*?')/g, function (m) {
+        return stash('<span class="hl-str">' + m + "</span>");
+      });
+      out = out.replace(/(#[^\n]*)/g, function (m) {
+        return stash('<span class="hl-com">' + m + "</span>");
+      });
+    } else if (lang === "js" || lang === "css" || lang === "sql") {
+      out = out.replace(/(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|'(?:\\.|[^'\\])*?'|`[\s\S]*?`)/g, function (m) {
+        return stash('<span class="hl-str">' + m + "</span>");
+      });
+      out = out.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g, function (m) {
+        return stash('<span class="hl-com">' + m + "</span>");
+      });
+    } else if (lang === "json") {
+      out = out.replace(/(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;)(\s*:)?/g, function (_, s, colon) {
+        return stash('<span class="' + (colon ? "hl-attr" : "hl-str") + '">' + s + "</span>" + (colon || ""));
+      });
+    } else if (lang === "html") {
+      out = out.replace(/(&lt;!--[\s\S]*?--&gt;)/g, function (m) {
+        return stash('<span class="hl-com">' + m + "</span>");
+      });
+      out = out.replace(/(&lt;\/?)([A-Za-z][\w:-]*)([\s\S]*?)(\/?&gt;)/g, function (_, o, tag, attrs, c) {
+        var styledAttrs = attrs.replace(/([\w:-]+)(=)(&quot;.*?&quot;|'.*?')/g,
+          '<span class="hl-attr">$1</span>$2<span class="hl-str">$3</span>');
+        return stash(o + '<span class="hl-tag">' + tag + "</span>" + styledAttrs + c);
+      });
+    }
+
+    var kw = null;
+    if (lang === "py") kw = /\b(def|class|return|import|from|as|if|elif|else|for|while|in|not|and|or|try|except|finally|with|yield|lambda|pass|break|continue|raise|True|False|None|async|await|self)\b/g;
+    else if (lang === "js") kw = /\b(function|var|let|const|return|if|else|for|while|do|switch|case|break|continue|try|catch|finally|throw|new|this|class|extends|import|export|from|default|async|await|true|false|null|undefined|typeof|instanceof)\b/g;
+    else if (lang === "json") kw = /\b(true|false|null)\b/g;
+    else if (lang === "sql") kw = /\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|INDEX|JOIN|LEFT|RIGHT|INNER|ON|GROUP|BY|ORDER|LIMIT|AS|AND|OR|NOT|NULL|PRIMARY|KEY)\b/gi;
+    else if (lang === "sh") kw = /\b(if|then|else|elif|fi|for|do|done|while|case|esac|export|local|return|exit|echo|cd|set)\b/g;
+
+    if (kw) out = out.replace(kw, '<span class="hl-kw">$1</span>');
+    if (lang === "py" || lang === "js") {
+      out = out.replace(/\b([A-Za-z_]\w*)(?=\s*\()/g, '<span class="hl-fn">$1</span>');
+    }
+    out = out.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="hl-num">$1</span>');
+    out = out.replace(/\u0001(\d+)\u0002/g, function (_, idx) { return tokens[+idx]; });
+    return out + "\n";
+  }
+
+  // ---------- View & Shell Navigation ----------
+  function showView(name) {
+    if (!VIEW_LABELS[name]) name = "workspace";
+    state.view = name;
+    document.querySelectorAll(".nav-item[data-view]").forEach(function (btn) {
+      btn.classList.toggle("active", btn.dataset.view === name);
     });
-    $("chatView").hidden = name !== "chat";
-    $("editorView").hidden = name !== "editor";
-    $("intelView").hidden = name !== "intel";
-    $("ollamaView").hidden = name !== "ollama";
-    if (name === "intel") {
-      refreshIndex();
-      refreshMemory();
-    }
-    if (name === "ollama") {
-      refreshOllamaPanel();
-    }
+    Object.keys(VIEW_LABELS).forEach(function (key) {
+      var section = $("view-" + key);
+      if (section) section.hidden = key !== name;
+    });
+    $("crumbView").textContent = VIEW_LABELS[name];
+    $("appShell").classList.remove("nav-mobile-open");
+    if (name === "pipeline") renderPipeline();
+    if (name === "code" && !state.files.length) refreshFiles();
+    if (name === "models") refreshModelsCenter();
+    if (name === "intel") { refreshIndex(); refreshMemory(); }
+    if (name === "settings") refreshRuntimeMeta();
+  }
+
+  function resetTaskState() {
+    state.agents = {};
+    state.extraAgents = [];
+    state.commMessages = [];
+    state.conflicts = [];
+    state.modifiedFiles = [];
+    state.tokensIn = 0;
+    state.tokensOut = 0;
+    state.totalTokens = 0;
+    state.latencyMs = 0;
+    state.currentPhase = "start";
+    state.activeOp = "Initializing…";
+    state.bubbles = {};
+    state.pendingTools = [];
+    CORE_AGENTS.forEach(function (a) {
+      state.agents[a.key] = { status: "pending", startTs: 0, endTs: 0, ms: 0, tokens: 0, ok: null, reason: "" };
+    });
+    renderPipeline();
+    renderRail();
+  }
+
+  function setMode(mode) {
+    state.mode = mode === "team" ? "team" : "solo";
+    document.querySelectorAll(".seg-btn[data-mode]").forEach(function (b) {
+      b.classList.toggle("active", b.dataset.mode === state.mode);
+    });
+    var chip = $("pipelineModeChip");
+    if (chip) chip.textContent = "mode: " + state.mode;
+    api("/api/settings", { method: "POST", body: { mode: state.mode } }).catch(function () {});
   }
 
   function setStat(text, cls) {
     var pill = $("statPill");
+    if (!pill) return;
     pill.textContent = text;
-    pill.className = "statpill" + (cls ? " " + cls : "");
+    pill.className = "statpill tnum" + (cls ? " " + cls : "");
   }
 
   function setRunning(flag) {
     state.running = !!flag;
     $("sendBtn").disabled = !!flag;
     $("stopBtn").hidden = !flag;
+    $("railStatusDot").className = "status-dot" + (flag ? " running" : "");
+    var badge = $("navAgentBadge");
+    if (badge) badge.className = "nav-badge" + (flag ? " live" : "");
     if (flag) {
       state.taskStartTs = Date.now();
       if (state.elapsedTimer) clearInterval(state.elapsedTimer);
-      state.elapsedTimer = setInterval(updateLiveStats, 500);
+      state.elapsedTimer = setInterval(function () {
+        $("railElapsed").textContent = fmtDuration(Date.now() - state.taskStartTs);
+      }, 250);
     } else if (state.elapsedTimer) {
       clearInterval(state.elapsedTimer);
       state.elapsedTimer = null;
     }
   }
 
-  function updateLiveStats(finalStats) {
-    var box = $("liveStats");
-    if (!box) return;
-    if (finalStats) {
-      var parts = [
-        (finalStats.latency_ms / 1000).toFixed(1) + "s",
-        (finalStats.llm_calls || 0) + " llm",
-        (finalStats.tool_calls || 0) + " tools",
-        (finalStats.total_tokens || 0) + " tok"
-      ];
-      if (finalStats.dedup_hits) parts.push(finalStats.dedup_hits + " dedup");
-      if (finalStats.max_rss_mb) parts.push(finalStats.max_rss_mb + "MB");
-      box.textContent = parts.join(" · ");
-      return;
+  function updateExecBadge(execMode, localOnly) {
+    var badge = $("execBadge");
+    var isLocal = execMode === "local";
+    if (badge) {
+      badge.textContent = isLocal ? (localOnly ? "LOCAL · PRIV" : "LOCAL") : "CLOUD";
+      badge.className = "exec-badge " + (isLocal ? "local" : "cloud");
+      badge.title = isLocal
+        ? "Prompts stay on your configured local Ollama server"
+        : "Prompts are sent to the configured cloud provider API";
     }
-    var elapsed = state.taskStartTs ? ((Date.now() - state.taskStartTs) / 1000).toFixed(1) : "0.0";
-    box.textContent = elapsed + "s · " + state.toolCount + " tools · " + state.commMessages.length + " msgs";
+    var kpiExec = $("kpiExecMode");
+    if (kpiExec) kpiExec.textContent = isLocal ? "Local" : "Cloud";
+    var kpiPriv = $("kpiPrivacySub");
+    if (kpiPriv) kpiPriv.textContent = isLocal ? (localOnly ? "local-only enforced" : "private local host") : "external cloud API";
+    $("railExec").textContent = isLocal ? (localOnly ? "local (private)" : "local") : "cloud";
   }
 
-  function addToFeed(node) {
-    var feed = $("feed");
-    var empty = $("emptyState");
-    if (empty) empty.remove();
-    feed.appendChild(node);
-    scrollFeed();
-    return node;
+  function resolvedProviderInfo() {
+    var selected = $("providerSelect").value || "auto";
+    var localOnly = !!(state.info && state.info.settings && state.info.settings.local_only);
+    var resolved = selected;
+    if (localOnly) {
+      resolved = "ollama";
+    } else if (selected === "auto" && state.info && state.info.providers) {
+      resolved = "ollama";
+      ["anthropic", "openai", "gemini"].forEach(function (name) {
+        if (resolved === "ollama" && state.info.providers[name] && state.info.providers[name].ready) resolved = name;
+      });
+    }
+    var meta = state.info && state.info.providers ? state.info.providers[resolved] : null;
+    var model = $("modelInput").value.trim() || (meta ? meta.default_model : "");
+    var isLocal = meta ? !!meta.is_local : resolved === "ollama";
+    return { provider: resolved, model: model, isLocal: isLocal, localOnly: localOnly, meta: meta };
   }
 
-  // ---------- markdown-lite for reports ----------
-  function renderReport(container, markdown) {
-    var lines = String(markdown || "").split("\n");
-    var i = 0;
-    var list = null;
-    while (i < lines.length) {
-      var line = lines[i];
-      if (line.indexOf("```") === 0) {
-        var code = [];
-        i += 1;
-        while (i < lines.length && lines[i].indexOf("```") !== 0) { code.push(lines[i]); i += 1; }
-        i += 1;
-        list = null;
-        container.appendChild(el("pre", "", code.join("\n")));
-        continue;
+  function updateActiveModelUI() {
+    var info = resolvedProviderInfo();
+    $("modelInput").placeholder = info.meta ? info.meta.default_model : "default model";
+    $("navModelBadge").textContent = info.provider;
+    $("railProvider").textContent = info.provider;
+    $("railModel").textContent = info.model || "—";
+    $("kpiActiveModel").textContent = info.model || "—";
+    $("kpiActiveProvider").textContent = info.provider + (info.meta && !info.meta.ready ? " (key missing)" : "");
+    updateExecBadge(info.isLocal ? "local" : "cloud", info.localOnly);
+    var ctx = state.modelCtx || (state.info && state.info.settings && state.info.settings.ollama_num_ctx) || 0;
+    $("railCtxLabel").textContent = ctx ? (state.totalTokens + " / " + ctx) : (state.totalTokens + " tok");
+  }
+
+  // ---------- Right Intelligence Panel & Pipeline Renderers ----------
+  function ensureAgentSlot(role) {
+    var key = String(role || "agent").toLowerCase();
+    if (!state.agents[key]) {
+      state.agents[key] = { status: "pending", startTs: 0, endTs: 0, ms: 0, tokens: 0, ok: null, reason: "" };
+      if (!CORE_AGENTS.some(function (a) { return a.key === key; })) {
+        state.extraAgents.push({ key: key, label: role, desc: "Specialist agent dispatched by the orchestrator." });
       }
-      if (/^#\s+/.test(line)) {
-        list = null;
-        container.appendChild(el("h3", "", line.replace(/^#\s+/, "")));
-      } else if (/^##\s+/.test(line)) {
-        list = null;
-        container.appendChild(el("h4", "", line.replace(/^##\s+/, "")));
-      } else if (/^###\s+/.test(line)) {
-        list = null;
-        container.appendChild(el("h4", "", line.replace(/^###\s+/, "")));
-      } else if (/^\s*-\s+/.test(line)) {
-        if (!list) { list = el("ul"); container.appendChild(list); }
-        list.appendChild(el("li", "", line.replace(/^\s*-\s+/, "")));
-      } else if (/^\|/.test(line)) {
-        list = null;
-        var table = [];
-        while (i < lines.length && /^\|/.test(lines[i])) {
-          if (!/^\|[\s\-|:]+\|?\s*$/.test(lines[i])) table.push(lines[i]);
-          i += 1;
+    }
+    return state.agents[key];
+  }
+
+  function renderRail() {
+    $("railPhase").textContent = state.currentPhase || "idle";
+    $("railTotalTok").textContent = state.totalTokens.toLocaleString();
+    $("railInOutTok").textContent = state.tokensIn.toLocaleString() + " / " + state.tokensOut.toLocaleString();
+    $("kpiTokens").textContent = state.totalTokens.toLocaleString();
+
+    var speedText = "—";
+    if (state.tokensOut > 0 && state.latencyMs > 100) {
+      speedText = (state.tokensOut / (state.latencyMs / 1000)).toFixed(1) + " tok/s";
+    }
+    $("railSpeed").textContent = speedText;
+    $("kpiSpeed").textContent = "speed: " + speedText;
+
+    var ctx = state.modelCtx || (state.info && state.info.settings && state.info.settings.ollama_num_ctx) || 0;
+    var pct = ctx > 0 ? Math.min(100, Math.round((state.totalTokens / ctx) * 100)) : 0;
+    var bar = $("railCtxBar");
+    bar.style.width = pct + "%";
+    bar.className = "meter-fill" + (pct > 85 ? " err" : pct > 65 ? " warn" : "");
+    $("railCtxLabel").textContent = ctx > 0 ? (pct + "% of " + ctx) : (state.totalTokens + " tok");
+    $("railRunningOp").textContent = state.activeOp || "Idle";
+
+    var agentsBox = $("railAgents");
+    agentsBox.innerHTML = "";
+    CORE_AGENTS.concat(state.extraAgents).forEach(function (def) {
+      var a = state.agents[def.key] || { status: "pending", ms: 0 };
+      var row = el("div", "rail-agent-row");
+      var dotCls = a.status === "active" ? "running" : a.status === "done" ? "ok" : a.status === "fail" ? "err" : "";
+      row.appendChild(el("span", "status-dot " + dotCls));
+      row.appendChild(el("span", "", def.label));
+      row.appendChild(el("span", "ms tnum", a.ms ? fmtDuration(a.ms) : a.status));
+      agentsBox.appendChild(row);
+    });
+
+    var filesBox = $("railFiles");
+    filesBox.innerHTML = "";
+    if (!state.modifiedFiles.length) {
+      filesBox.appendChild(el("span", "mono faint", "None yet"));
+    } else {
+      state.modifiedFiles.forEach(function (p) {
+        var btn = el("button", "rail-file", "• " + p);
+        btn.type = "button";
+        btn.addEventListener("click", function () { openDiffForFile(p); });
+        filesBox.appendChild(btn);
+      });
+    }
+    var diffBadge = $("navDiffBadge");
+    if (diffBadge) {
+      diffBadge.hidden = !state.modifiedFiles.length;
+      diffBadge.textContent = String(state.modifiedFiles.length);
+    }
+  }
+
+  function renderPipelineStrip() {
+    var strip = $("pipelineStrip");
+    strip.innerHTML = "";
+    var list = CORE_AGENTS.concat(state.extraAgents);
+    var anyActive = list.some(function (d) {
+      var a = state.agents[d.key];
+      return a && a.status !== "pending";
+    });
+    strip.hidden = !state.running && !anyActive;
+    list.forEach(function (def, i) {
+      var a = state.agents[def.key] || { status: "pending" };
+      if (i > 0) strip.appendChild(el("span", "pipe-arrow", "›"));
+      var node = el("span", "pipe-node " + a.status);
+      var dotCls = a.status === "active" ? "running" : a.status === "done" ? "ok" : a.status === "fail" ? "err" : "";
+      node.appendChild(el("span", "status-dot " + dotCls));
+      node.appendChild(document.createTextNode(def.label));
+      strip.appendChild(node);
+    });
+  }
+
+  function renderPipeline() {
+    $("pipelinePhaseChip").textContent = "phase: " + (state.currentPhase || "idle");
+    $("pipelineModeChip").textContent = "mode: " + state.mode;
+    var grid = $("pipelineGrid");
+    grid.innerHTML = "";
+    CORE_AGENTS.concat(state.extraAgents).forEach(function (def) {
+      var a = state.agents[def.key] || { status: "pending", ms: 0, tokens: 0, reason: "" };
+      var card = el("div", "agent-card " + a.status);
+      var top = el("div", "agent-card-top");
+      var title = el("div", "agent-card-title");
+      var dotCls = a.status === "active" ? "running" : a.status === "done" ? "ok" : a.status === "fail" ? "err" : "";
+      title.appendChild(el("span", "status-dot " + dotCls));
+      title.appendChild(document.createTextNode(def.label));
+      top.appendChild(title);
+      top.appendChild(el("span", "agent-state-pill", a.status));
+      card.appendChild(top);
+      card.appendChild(el("div", "agent-card-desc", a.reason || def.desc));
+      var metrics = el("div", "agent-card-metrics tnum");
+      metrics.appendChild(el("span", "", "time: " + (a.ms ? fmtDuration(a.ms) : "—")));
+      metrics.appendChild(el("span", "", "tok: " + (a.tokens || 0)));
+      card.appendChild(metrics);
+      grid.appendChild(card);
+    });
+
+    $("commCountChip").textContent = state.commMessages.length + " messages";
+    var commBox = $("commFeed");
+    commBox.innerHTML = "";
+    if (!state.commMessages.length) {
+      commBox.appendChild(el("div", "faint mono", "No messages emitted in the current task yet."));
+    } else {
+      state.commMessages.slice(-40).forEach(function (m) {
+        var row = el("div", "comm-row");
+        row.appendChild(el("div", "comm-meta", (m.sender || "agent") + " → " + (m.recipient || "all") + " · " + (m.kind || "msg")));
+        row.appendChild(el("div", "", m.summary || JSON.stringify(m.payload || {})));
+        commBox.appendChild(row);
+      });
+    }
+
+    $("conflictCountChip").textContent = state.conflicts.length + " conflicts";
+    var confBox = $("conflictFeed");
+    confBox.innerHTML = "";
+    if (!state.conflicts.length) {
+      confBox.appendChild(el("div", "faint mono", "No conflicts or repair cycles recorded."));
+    } else {
+      state.conflicts.forEach(function (c) {
+        var row = el("div", "comm-row conflict");
+        row.appendChild(el("div", "comm-meta", c.type || "conflict"));
+        row.appendChild(el("div", "", c.detail || JSON.stringify(c)));
+        confBox.appendChild(row);
+      });
+    }
+  }
+
+  // ---------- Event Stream Handler (required contract: handleEvent) ----------
+  function appendFeed(node) {
+    clearEmptyState();
+    $("feed").appendChild(node);
+    scrollFeed();
+  }
+
+  function getAgentEntry(agent) {
+    var key = String(agent || "developer").toLowerCase();
+    var slot = state.bubbles[key];
+    if (!slot) {
+      var wrap = el("div", "exec-entry agent-entry");
+      var head = el("div", "agent-entry-head");
+      head.appendChild(el("span", "role-tag " + key, agent || "developer"));
+      head.appendChild(el("span", "faint", "streaming"));
+      var body = el("div", "agent-entry-body streaming-cursor");
+      wrap.appendChild(head);
+      wrap.appendChild(body);
+      appendFeed(wrap);
+      slot = { wrap: wrap, head: head, body: body, text: "" };
+      state.bubbles[key] = slot;
+    }
+    return slot;
+  }
+
+  function renderReport(container, md) {
+    container.innerHTML = "";
+    var lines = String(md || "").split("\n");
+    var inCode = false, codeLines = [], list = null;
+    lines.forEach(function (line) {
+      if (line.trim().indexOf("```") === 0) {
+        if (inCode) {
+          container.appendChild(el("pre", "mono", codeLines.join("\n")));
+          codeLines = [];
+          inCode = false;
+        } else {
+          list = null;
+          inCode = true;
         }
-        container.appendChild(el("pre", "", table.join("\n")));
-        continue;
-      } else if (line.trim() === "") {
+        return;
+      }
+      if (inCode) { codeLines.push(line); return; }
+      if (/^#{1,3}\s+/.test(line)) {
         list = null;
-      } else {
+        container.appendChild(el("h3", "", line.replace(/^#{1,3}\s+/, "")));
+      } else if (/^[-*]\s+/.test(line)) {
+        if (!list) { list = el("ul"); container.appendChild(list); }
+        list.appendChild(el("li", "", line.replace(/^[-*]\s+/, "")));
+      } else if (line.trim()) {
         list = null;
         container.appendChild(el("p", "", line));
       }
-      i += 1;
-    }
-  }
-
-  // ---------- progress & agent communication ----------
-  function resetProgress() {
-    $("phases").innerHTML = "";
-    $("agents").innerHTML = "";
-    $("commList").innerHTML = "";
-    $("commCount").textContent = "0";
-    $("conflictBadge").hidden = true;
-    $("commPanel").hidden = true;
-    $("commPanel").open = false;
-    $("progress").hidden = false;
-    state.agentChips = {};
-    state.phases = [];
-    state.commMessages = [];
-    state.conflicts = [];
-    state.toolCount = 0;
-    updateLiveStats();
-  }
-
-  function phaseChip(name) {
-    var current = document.querySelector("#phases .chip.active");
-    if (current) {
-      if (current.dataset.phase === name) return;
-      current.classList.remove("active");
-      current.classList.add("done");
-    }
-    var chip = el("span", "chip active", name);
-    chip.dataset.phase = name;
-    $("phases").appendChild(chip);
-    state.phases.push(chip);
-  }
-
-  function finishProgress(failed) {
-    state.phases.forEach(function (chip) {
-      chip.classList.remove("active");
-      if (!chip.classList.contains("done")) chip.classList.add(failed ? "fail" : "done");
     });
-    Object.keys(state.agentChips).forEach(function (key) {
-      var chip = state.agentChips[key];
-      if (chip.classList.contains("active")) {
-        chip.classList.remove("active");
-        chip.classList.add(failed ? "fail" : "done");
-      }
-    });
-  }
-
-  function agentChip(label) {
-    if (state.agentChips[label]) return state.agentChips[label];
-    var chip = el("span", "chip active", label);
-    $("agents").appendChild(chip);
-    state.agentChips[label] = chip;
-    return chip;
-  }
-
-  function onAgentMessage(msg) {
-    if (!msg) return;
-    state.commMessages.push(msg);
-    $("commPanel").hidden = false;
-    $("commCount").textContent = String(state.commMessages.length);
-    var item = el("div", "comm-item " + (msg.kind || ""));
-    item.appendChild(el("span", "route", (msg.sender || "?") + " → " + (msg.recipient || "all") + " [" + (msg.kind || "info") + "]"));
-    var text = (msg.subject ? msg.subject + " — " : "") + (msg.body || "").slice(0, 220);
-    item.appendChild(document.createTextNode(text));
-    $("commList").appendChild(item);
-    updateLiveStats();
-  }
-
-  function onConflicts(list) {
-    if (!list || !list.length) return;
-    state.conflicts = list;
-    $("commPanel").hidden = false;
-    $("commPanel").open = true;
-    var badge = $("conflictBadge");
-    badge.hidden = false;
-    badge.textContent = list.length + " conflict" + (list.length === 1 ? "" : "s");
-  }
-
-  // ---------- event handling ----------
-  function agentBubble(agent) {
-    if (state.bubbles[agent]) return state.bubbles[agent];
-    var bubble = el("div", "bubble agent streaming");
-    var who = el("div", "who", agent || "agent");
-    var body = el("div", "body");
-    bubble.appendChild(who);
-    bubble.appendChild(body);
-    addToFeed(bubble);
-    state.bubbles[agent] = { bubble: bubble, body: body, who: who };
-    return state.bubbles[agent];
-  }
-
-  function onText(agent, delta) {
-    var slot = agentBubble(agent);
-    slot.body.textContent += delta;
-    scrollFeed();
-  }
-
-  function onMessage(agent, text) {
-    var slot = agentBubble(agent);
-    if (!slot.body.textContent && text) slot.body.textContent = text;
-    slot.bubble.classList.remove("streaming");
-  }
-
-  function onToolStart(ev) {
-    state.toolCount += 1;
-    updateLiveStats();
-    var details = el("details", "tool-row running");
-    var summary = el("summary");
-    summary.appendChild(el("span", "tstate", "running"));
-    summary.appendChild(el("span", "tname", ev.tool));
-    summary.appendChild(el("span", "targs", fmtArgs(ev.args)));
-    details.appendChild(summary);
-    addToFeed(details);
-    state.pendingTools.push({ name: ev.tool, args: fmtArgs(ev.args), node: details, summary: summary, done: false });
-  }
-
-  function onToolEnd(ev) {
-    var key = fmtArgs(ev.args);
-    var slot = null;
-    for (var i = 0; i < state.pendingTools.length; i++) {
-      var item = state.pendingTools[i];
-      if (!item.done && item.name === ev.tool && item.args === key) { slot = item; break; }
-    }
-    if (!slot) {
-      var details = el("details", "tool-row");
-      var summary = el("summary");
-      summary.appendChild(el("span", "tstate", ""));
-      summary.appendChild(el("span", "tname", ev.tool));
-      summary.appendChild(el("span", "targs", key));
-      details.appendChild(summary);
-      addToFeed(details);
-      slot = { name: ev.tool, args: key, node: details, summary: summary, done: false };
-      state.pendingTools.push(slot);
-    }
-    slot.done = true;
-    var failed = !!ev.is_error;
-    slot.node.classList.remove("running");
-    slot.node.classList.add(failed ? "fail" : "ok");
-    slot.summary.firstChild.textContent = failed ? "failed" : "done";
-    var output = String(ev.output || "");
-    var pre = el("pre", "", output.length > 8000 ? output.slice(0, 4000) + "\n...\n" + output.slice(-3500) : output);
-    slot.node.appendChild(pre);
-    if (failed) slot.node.open = true;
-    scrollFeed();
-  }
-
-  function onApprovalRequest(ev) {
-    var card = el("div", "card");
-    card.appendChild(el("div", "title", (ev.destructive ? "Destructive action needs approval: " : "Approval needed: ") + (ev.action || "")));
-    card.appendChild(el("pre", "", ev.detail || ""));
-    var actions = el("div", "actions");
-    var allow = el("button", "btn-allow", "Allow");
-    var deny = el("button", "btn-deny", "Deny");
-    allow.type = "button";
-    deny.type = "button";
-    var resolved = false;
-    function answer(ok) {
-      if (resolved) return;
-      resolved = true;
-      allow.disabled = true;
-      deny.disabled = true;
-      api("/api/approve", { method: "POST", body: { task_id: state.taskId, request_id: ev.request_id, allow: ok } })
-        .then(function () { card.appendChild(el("span", "muted", ok ? " Allowed." : " Denied.")); })
-        .catch(function (err) { card.appendChild(el("span", "muted", " Error: " + err.message)); });
-    }
-    allow.addEventListener("click", function () { answer(true); });
-    deny.addEventListener("click", function () { answer(false); });
-    actions.appendChild(allow);
-    actions.appendChild(deny);
-    card.appendChild(actions);
-    card.dataset.requestId = ev.request_id;
-    addToFeed(card);
-    setStat("waiting for approval", "busy");
-  }
-
-  function onApprovalResult(ev) {
-    document.querySelectorAll(".card").forEach(function (card) {
-      if (card.dataset.requestId === ev.request_id) {
-        card.style.opacity = "0.65";
-        card.appendChild(el("div", "muted", ev.allowed ? "Allowed." : "Denied."));
-      }
-    });
-  }
-
-  function onVerify(ev) {
-    var row = el("div", "verify-row " + (ev.ok ? "pass" : "fail"));
-    var text = ev.ok ? "Verification passed" : "Verification failed";
-    if (ev.command) text += " — tests: " + ev.command;
-    else if (ev.test_found) text += " — tests were not run";
-    else text += " — no test runner found";
-    row.textContent = text;
-    if (ev.diagnosis && ev.diagnosis.brief) {
-      row.appendChild(el("pre", "", ev.diagnosis.brief));
-    }
-    (ev.issues || []).forEach(function (issue) { row.appendChild(el("pre", "", issue)); });
-    addToFeed(row);
-  }
-
-  function onPlan(ev) {
-    var box = el("details", "plan-box");
-    var label = "Implementation plan";
-    if (ev.task_plan && ev.task_plan.specialists && ev.task_plan.specialists.length) {
-      label += " (" + ev.task_plan.complexity + " · " + ev.task_plan.specialists.join(", ") + ")";
-    }
-    box.appendChild(el("summary", "", label));
-    box.appendChild(el("div", "body", ev.text || ""));
-    box.open = true;
-    addToFeed(box);
-  }
-
-  function onTaskEnd(ev) {
-    var report = ev.report || {};
-    finishProgress(report.status !== "completed");
-    var wrapper = el("div", "report");
-    renderReport(wrapper, report.report || report.summary || "(no report)");
-    addToFeed(wrapper);
-    state.bubbles = {};
-    state.pendingTools = [];
-    var stats = report.stats || {};
-    updateLiveStats(stats);
-    setStat(
-      (report.status || "done") + " · " + (stats.total_tokens || 0) + " tok · " +
-      ((stats.latency_ms || 0) / 1000).toFixed(1) + "s",
-      report.status === "completed" ? "ok" : "err"
-    );
-    setRunning(false);
-    refreshTasks();
-    refreshFiles();
-    refreshRuntimeMeta();
+    if (inCode && codeLines.length) container.appendChild(el("pre", "mono", codeLines.join("\n")));
   }
 
   function handleEvent(ev) {
-    var agent = ev.label || ev.agent || "agent";
+    if (!ev || !ev.kind) return;
+    var agent = ev.agent || ev.label || "";
     switch (ev.kind) {
       case "task_start":
-        phaseChip("start");
+        state.currentPhase = "start";
+        state.activeOp = "Starting " + (ev.mode || state.mode) + " task";
         if (ev.execution) updateExecBadge(ev.execution, ev.local_only);
+        if (ev.provider) $("railProvider").textContent = ev.provider;
+        if (ev.model) $("railModel").textContent = ev.model;
+        renderPipelineStrip();
+        renderRail();
         break;
       case "phase":
-        phaseChip(ev.name === "repair" ? "repair " + (ev.attempt || "") : ev.name);
+        state.currentPhase = ev.name === "repair" ? "repair " + (ev.attempt || "") : (ev.name || "");
+        state.activeOp = "Phase: " + state.currentPhase;
+        if (ev.name === "repair") {
+          state.conflicts.push({ type: "repair attempt " + (ev.attempt || 1), detail: "Verification failed — entering Debugger repair cycle." });
+        }
+        renderRail();
+        renderPipeline();
         break;
       case "agent_start":
-        agentChip(agent);
-        delete state.bubbles[agent];
-        break;
-      case "agent_message":
-        onAgentMessage(ev.message);
-        break;
-      case "conflicts":
-        onConflicts(ev.conflicts);
-        break;
-      case "text":
-        onText(agent, ev.text || "");
-        break;
-      case "message":
-        onMessage(agent, ev.text || "");
-        break;
-      case "tool_start":
-        onToolStart(ev);
-        break;
-      case "tool_end":
-        onToolEnd(ev);
-        break;
-      case "approval_request":
-        onApprovalRequest(ev);
-        break;
-      case "approval_result":
-        onApprovalResult(ev);
-        break;
-      case "verify":
-        onVerify(ev);
-        break;
-      case "plan":
-        onPlan(ev);
+        var slotA = ensureAgentSlot(agent);
+        slotA.status = "active";
+        slotA.startTs = Date.now();
+        state.activeOp = (agent || "agent") + " running";
+        delete state.bubbles[String(agent).toLowerCase()];
+        renderPipelineStrip();
+        renderPipeline();
+        renderRail();
         break;
       case "agent_end":
-        var chip = state.agentChips[agent];
-        if (chip) {
-          chip.classList.remove("active");
-          chip.classList.add(ev.ok ? "done" : "fail");
+        var slotE = ensureAgentSlot(agent);
+        slotE.status = ev.ok ? "done" : "fail";
+        slotE.endTs = Date.now();
+        slotE.ms = (ev.stats && ev.stats.latency_ms) || (slotE.startTs ? slotE.endTs - slotE.startTs : 0);
+        slotE.tokens = (ev.stats && ev.stats.total_tokens) || 0;
+        slotE.ok = !!ev.ok;
+        slotE.reason = ev.reason || "";
+        if (ev.stats) {
+          state.tokensIn += ev.stats.input_tokens || 0;
+          state.tokensOut += ev.stats.output_tokens || 0;
+          state.totalTokens = Math.max(state.totalTokens, state.tokensIn + state.tokensOut);
+          state.latencyMs += ev.stats.latency_ms || 0;
         }
-        var slot = state.bubbles[agent];
-        if (slot) slot.bubble.classList.remove("streaming");
+        var b = state.bubbles[String(agent).toLowerCase()];
+        if (b) {
+          b.body.classList.remove("streaming-cursor");
+          b.head.lastChild.textContent = (ev.ok ? "completed" : "stopped") + (slotE.ms ? " · " + fmtDuration(slotE.ms) : "");
+        }
+        renderPipelineStrip();
+        renderPipeline();
+        renderRail();
+        break;
+      case "agent_message":
+        if (ev.message) state.commMessages.push(ev.message);
+        if (state.view === "pipeline") renderPipeline();
+        break;
+      case "conflicts":
+        (ev.conflicts || []).forEach(function (c) {
+          state.conflicts.push({ type: "conflict", detail: typeof c === "string" ? c : (c.summary || JSON.stringify(c)) });
+        });
+        if (state.view === "pipeline") renderPipeline();
+        break;
+      case "text":
+        var st = getAgentEntry(agent);
+        st.text += ev.text || "";
+        st.body.textContent = st.text;
+        scrollFeed();
+        break;
+      case "message":
+        if (ev.text) {
+          var sm = getAgentEntry(agent);
+          sm.text = ev.text;
+          sm.body.textContent = ev.text;
+          sm.body.classList.remove("streaming-cursor");
+        }
+        break;
+      case "tool_start":
+        state.activeOp = "Tool: " + (ev.tool || "tool");
+        var tc = el("details", "tool-card");
+        var sum = el("summary");
+        sum.appendChild(el("span", "status-dot running"));
+        sum.appendChild(el("span", "tool-name", ev.tool || "tool"));
+        sum.appendChild(el("span", "tool-args", fmtArgs(ev.args)));
+        tc.appendChild(sum);
+        tc.appendChild(el("pre", "", "running…"));
+        appendFeed(tc);
+        state.pendingTools.push({ node: tc, sum: sum, tool: ev.tool, args: ev.args });
+        renderRail();
+        break;
+      case "tool_end":
+        var pt = state.pendingTools.shift();
+        if (pt) {
+          pt.sum.firstChild.className = "status-dot " + (ev.is_error ? "err" : "ok");
+          if (ev.is_error) pt.node.classList.add("err");
+          pt.node.lastChild.textContent = String(ev.output || "(no output)").slice(0, 6000);
+        }
+        if (!ev.is_error && ev.args && ev.args.path && /^(write_file|edit_file|delete_file|move_file)$/.test(ev.tool || "")) {
+          if (state.modifiedFiles.indexOf(ev.args.path) === -1) state.modifiedFiles.push(ev.args.path);
+          renderRail();
+        }
+        break;
+      case "approval_request":
+        var ac = el("div", "approval-card" + (ev.destructive ? " destructive" : ""));
+        ac.appendChild(el("h4", "", (ev.destructive ? "Destructive action approval: " : "Approval required: ") + (ev.action || "")));
+        ac.appendChild(el("pre", "mono", ev.detail || ""));
+        var actions = el("div", "approval-actions");
+        var allowBtn = el("button", "primary small", "Allow");
+        var denyBtn = el("button", "danger small", "Deny");
+        allowBtn.type = "button"; denyBtn.type = "button";
+        allowBtn.addEventListener("click", function () { submitApproval(ev.request_id, true, ac, allowBtn, denyBtn); });
+        denyBtn.addEventListener("click", function () { submitApproval(ev.request_id, false, ac, allowBtn, denyBtn); });
+        actions.appendChild(allowBtn);
+        actions.appendChild(denyBtn);
+        ac.appendChild(actions);
+        appendFeed(ac);
+        setStat("awaiting approval", "busy");
+        state.activeOp = "Waiting for user approval";
+        renderRail();
+        break;
+      case "approval_result":
+        appendFeed(el("div", "system-note", "Approval " + (ev.allowed ? "granted." : "denied.")));
+        break;
+      case "verify":
+        var vc = el("div", "verify-card " + (ev.ok ? "pass" : "fail"));
+        vc.textContent = (ev.ok ? "✓ Verification passed" : "✕ Verification failed") +
+          (ev.command ? " — " + ev.command : ev.test_found ? " — tests not run" : " — no test runner found");
+        if (ev.diagnosis && ev.diagnosis.brief) vc.appendChild(el("pre", "mono", ev.diagnosis.brief));
+        (ev.issues || []).forEach(function (iss) { vc.appendChild(el("pre", "mono", iss)); });
+        appendFeed(vc);
+        break;
+      case "plan":
+        var pc = el("details", "plan-card");
+        pc.open = true;
+        var label = "Implementation plan";
+        if (ev.task_plan && ev.task_plan.complexity) label += " · " + ev.task_plan.complexity;
+        pc.appendChild(el("summary", "", label));
+        pc.appendChild(el("div", "body", ev.text || ""));
+        appendFeed(pc);
         break;
       case "notice":
-        addToFeed(el("div", "system-line", ev.message || ""));
+        appendFeed(el("div", "system-note", "· " + (ev.message || "")));
         break;
       case "error":
-        addToFeed(el("div", "bubble agent", "Error: " + (ev.message || "unknown error")));
-        break;
       case "task_error":
-        addToFeed(el("div", "bubble agent", "Task error: " + (ev.message || "unknown error")));
-        finishProgress(true);
+        appendFeed(el("div", "verify-card fail", ev.message || "Execution error"));
+        if (ev.kind === "task_error") {
+          setRunning(false);
+          setStat("failed", "err");
+          state.activeOp = "Failed";
+          state.currentPhase = "error";
+          renderRail();
+        }
         break;
       case "task_end":
-        onTaskEnd(ev);
+        var report = ev.report || {};
+        var stats = report.stats || {};
+        if (stats.total_tokens) state.totalTokens = stats.total_tokens;
+        if (stats.input_tokens) state.tokensIn = stats.input_tokens;
+        if (stats.output_tokens) state.tokensOut = stats.output_tokens;
+        if (stats.latency_ms) state.latencyMs = stats.latency_ms;
+        if (Array.isArray(report.changed)) {
+          report.changed.forEach(function (f) {
+            if (state.modifiedFiles.indexOf(f) === -1) state.modifiedFiles.push(f);
+          });
+        }
+        var rc = el("div", "report-card");
+        renderReport(rc, report.report || report.summary || "(no report)");
+        appendFeed(rc);
+        state.currentPhase = report.status || "done";
+        state.activeOp = "Idle";
+        setRunning(false);
+        setStat((report.status || "done") + " · " + state.totalTokens + " tok", report.status === "completed" ? "ok" : "err");
+        renderRail();
+        renderPipeline();
+        renderPipelineStrip();
+        refreshTasks();
+        refreshFiles();
         break;
     }
   }
 
-  // ---------- polling ----------
+  function submitApproval(rid, allow, card, aBtn, dBtn) {
+    aBtn.disabled = true; dBtn.disabled = true;
+    api("/api/approve", { method: "POST", body: { request_id: rid, allow: allow } })
+      .then(function () { card.style.opacity = "0.65"; })
+      .catch(function (err) { toast("Approval error: " + err.message, "err"); });
+  }
+
   function pollTask() {
-    if (!state.polling || !state.taskId) return;
-    var taskId = state.taskId;
-    api("/api/task?id=" + encodeURIComponent(taskId) + "&since=" + state.since)
+    if (!state.taskId) return;
+    api("/api/task?id=" + encodeURIComponent(state.taskId) + "&since=" + state.since)
       .then(function (data) {
-        if (taskId !== state.taskId) return;
-        (data.events || []).forEach(function (ev) {
-          state.since = Math.max(state.since, ev.seq || 0);
-          handleEvent(ev);
-        });
+        (data.events || []).forEach(function (ev) { handleEvent(ev); });
+        state.since = data.last_seq || state.since;
         if (data.status === "running") {
-          setTimeout(pollTask, 280);
+          setTimeout(pollTask, 260);
         } else {
           state.polling = false;
           if (data.status === "error") {
-            setStat("failed", "err");
             setRunning(false);
-            finishProgress(true);
+            setStat("failed", "err");
           }
         }
-      })
-      .catch(function (err) {
-        addToFeed(el("div", "system-line", "Connection problem: " + err.message));
-        setTimeout(pollTask, 1500);
+      }).catch(function () {
+        setTimeout(pollTask, 1200);
       });
   }
 
-  function sendMessage(text) {
+  function sendTask(text) {
     if (state.running) return;
     text = (text || "").trim();
     if (!text) return;
+    showView("workspace");
+    resetTaskState();
     setRunning(true);
-    setStat("working...", "busy");
-    state.bubbles = {};
-    state.pendingTools = [];
-    state.since = 0;
-    state.taskId = null;
-    var empty = $("emptyState");
-    if (empty) empty.remove();
-    document.querySelectorAll("#feed > *").forEach(function (node) { node.remove(); });
-    addToFeed(el("div", "bubble user", text));
-    resetProgress();
-    phaseChip("thinking");
+    setStat("running…", "busy");
+    $("feed").innerHTML = "";
+    var taskCard = el("div", "exec-entry exec-task");
+    taskCard.appendChild(el("div", "exec-task-head", "Task · " + state.mode));
+    taskCard.appendChild(el("div", "exec-task-body", text));
+    if (state.attachments.length) {
+      var pills = el("div", "attached-pills");
+      state.attachments.forEach(function (f) { pills.appendChild(el("span", "file-chip", f)); });
+      taskCard.appendChild(pills);
+    }
+    appendFeed(taskCard);
+    var contextFiles = state.attachments.slice();
+    state.attachments = [];
+    renderAttachments();
+
     api("/api/chat", {
       method: "POST",
       body: {
         message: text,
-        mode: $("modeSelect").value,
+        mode: state.mode,
         provider: $("providerSelect").value,
         model: $("modelInput").value.trim(),
         auto_approve: $("autoApprove").checked,
         max_steps: parseInt($("maxStepsInput").value, 10) || 25,
-        max_repairs: parseInt($("maxRepairsInput").value, 10)
+        max_repairs: parseInt($("maxRepairsInput").value, 10),
+        context_files: contextFiles
       }
     }).then(function (data) {
       state.taskId = data.task_id;
@@ -535,20 +774,56 @@
     }).catch(function (err) {
       setRunning(false);
       setStat("error", "err");
-      addToFeed(el("div", "bubble agent", "Cannot start task: " + err.message));
+      appendFeed(el("div", "verify-card fail", "Cannot start task: " + err.message));
+      toast(err.message, "err");
     });
   }
 
   function cancelTask() {
     if (!state.taskId) return;
-    $("stopBtn").disabled = true;
     api("/api/cancel", { method: "POST", body: { task_id: state.taskId } })
-      .then(function () { setStat("stopping...", "busy"); })
-      .catch(function () {})
-      .finally(function () { $("stopBtn").disabled = false; });
+      .then(function () { setStat("stopping…", "busy"); toast("Cancellation requested"); })
+      .catch(function (err) { toast(err.message, "err"); });
   }
 
-  // ---------- files & editor ----------
+  // ---------- Composer File Attachments ----------
+  function renderAttachments() {
+    var box = $("composerAttachments");
+    box.innerHTML = "";
+    box.hidden = !state.attachments.length;
+    state.attachments.forEach(function (path) {
+      var chip = el("span", "file-chip");
+      chip.appendChild(document.createTextNode(path));
+      var rm = el("button", "", "×");
+      rm.type = "button";
+      rm.addEventListener("click", function () {
+        state.attachments = state.attachments.filter(function (f) { return f !== path; });
+        renderAttachments();
+      });
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+  }
+
+  function renderAttachList() {
+    var q = $("attachSearch").value.trim().toLowerCase();
+    var list = $("attachList");
+    list.innerHTML = "";
+    state.files.filter(function (f) { return !q || f.path.toLowerCase().indexOf(q) !== -1; }).slice(0, 60).forEach(function (f) {
+      var btn = el("button", "attach-opt", f.path);
+      btn.type = "button";
+      btn.addEventListener("click", function () {
+        if (state.attachments.indexOf(f.path) === -1 && state.attachments.length < 6) {
+          state.attachments.push(f.path);
+          renderAttachments();
+        }
+        $("attachPopover").hidden = true;
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  // ---------- Code Studio (Explorer, Multi-tab Syntax Editor, Diff, Terminal) ----------
   function refreshFiles() {
     return api("/api/files").then(function (data) {
       state.files = data.files || [];
@@ -557,396 +832,271 @@
   }
 
   function renderFiles() {
-    var filter = $("fileFilter").value.trim().toLowerCase();
+    var filter = ($("fileFilter").value || "").trim().toLowerCase();
     var list = $("fileList");
     list.innerHTML = "";
-    var shown = 0;
-    state.files.forEach(function (file) {
-      if (filter && file.path.toLowerCase().indexOf(filter) === -1) return;
-      shown += 1;
-      var row = el("div", "file-row" + (state.openFile === file.path ? " active" : ""));
-      var slash = file.path.lastIndexOf("/");
-      if (slash >= 0) row.appendChild(el("span", "dir", file.path.slice(0, slash + 1)));
-      row.appendChild(document.createTextNode(file.path.slice(slash + 1)));
-      row.title = file.path + " (" + file.size + " bytes)";
-      row.addEventListener("click", function () { openFile(file.path); });
+    state.files.filter(function (f) { return !filter || f.path.toLowerCase().indexOf(filter) !== -1; }).slice(0, 400).forEach(function (f) {
+      var row = el("div", "file-row" + (state.activeTabPath === f.path ? " active" : ""));
+      var idx = f.path.lastIndexOf("/");
+      if (idx >= 0) row.appendChild(el("span", "dir", f.path.slice(0, idx + 1)));
+      row.appendChild(document.createTextNode(f.path.slice(idx + 1)));
+      row.title = f.path;
+      row.addEventListener("click", function () { openFile(f.path); });
       list.appendChild(row);
-      if (shown >= 400) list.appendChild(el("div", "muted", "... more files (use the filter)"));
     });
-    if (!shown) list.appendChild(el("div", "muted", state.files.length ? "No files match." : "No files yet."));
   }
 
-  function updateEditorGutter() {
-    var editor = $("editor");
-    var count = (editor.value || "").split("\n").length;
-    var lines = [];
-    for (var i = 1; i <= count; i++) lines.push(String(i));
-    $("editorGutter").textContent = lines.join("\n");
+  function getTab(path) {
+    return state.openTabs.find(function (t) { return t.path === path; }) || null;
+  }
+
+  function renderTabs() {
+    var bar = $("editorTabs");
+    bar.innerHTML = "";
+    state.openTabs.forEach(function (tab) {
+      var node = el("div", "editor-tab" + (tab.path === state.activeTabPath ? " active" : ""));
+      if (tab.dirty) node.appendChild(el("span", "unsaved-dot"));
+      var name = tab.path.split("/").pop();
+      node.appendChild(document.createTextNode(name));
+      var x = el("span", "tab-close", "×");
+      x.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        if (tab.dirty && !window.confirm("Discard unsaved changes in " + tab.path + "?")) return;
+        state.openTabs = state.openTabs.filter(function (t) { return t.path !== tab.path; });
+        if (state.activeTabPath === tab.path) {
+          state.activeTabPath = state.openTabs.length ? state.openTabs[state.openTabs.length - 1].path : null;
+        }
+        renderTabs();
+        syncEditorToActiveTab();
+      });
+      node.appendChild(x);
+      node.title = tab.path;
+      node.addEventListener("click", function () {
+        state.activeTabPath = tab.path;
+        $("diffPane").hidden = true;
+        $("codeEditorPane").style.display = "flex";
+        renderTabs();
+        syncEditorToActiveTab();
+      });
+      bar.appendChild(node);
+    });
+  }
+
+  function syncEditorHighlight() {
+    var ed = $("editor");
+    var hl = $("editorHighlight");
+    hl.innerHTML = highlightCode(ed.value, state.activeTabPath);
+    var lines = (ed.value || "").split("\n").length;
+    var nums = [];
+    for (var i = 1; i <= Math.max(1, lines); i++) nums.push(i);
+    $("editorGutter").textContent = nums.join("\n");
   }
 
   function updateCursorPos() {
-    var editor = $("editor");
-    var before = (editor.value || "").slice(0, editor.selectionStart || 0).split("\n");
+    var ed = $("editor");
+    var pos = ed.selectionStart || 0;
+    var before = ed.value.slice(0, pos).split("\n");
     $("editorCursor").textContent = "Ln " + before.length + ", Col " + (before[before.length - 1].length + 1);
   }
 
-  function showEditorBanner(text, cls) {
-    var banner = $("editorBanner");
-    if (!text) {
-      banner.hidden = true;
-      banner.textContent = "";
+  function syncEditorToActiveTab() {
+    var tab = getTab(state.activeTabPath);
+    var ed = $("editor");
+    if (!tab) {
+      ed.value = "";
+      ed.disabled = true;
+      $("editorPath").textContent = "No file open";
+      $("editorStatus").textContent = "";
+      $("editorHighlight").innerHTML = "";
+      $("editorGutter").textContent = "1";
       return;
     }
-    banner.hidden = false;
-    banner.className = "editor-banner" + (cls ? " " + cls : "");
-    banner.textContent = text;
+    ed.disabled = false;
+    ed.value = tab.content;
+    $("editorPath").textContent = tab.path;
+    $("editorStatus").textContent = tab.dirty ? "unsaved" : "saved";
+    $("editorStatus").style.color = tab.dirty ? "var(--warn)" : "var(--text-tertiary)";
+    syncEditorHighlight();
+    updateCursorPos();
+    renderFiles();
   }
 
   function openFile(path) {
-    api("/api/file?path=" + encodeURIComponent(path)).then(function (data) {
-      state.openFile = data.path;
-      state.editorDirty = false;
-      $("editorPath").textContent = data.path;
-      $("editorStatus").textContent = (data.lang || "text") + " · " + data.size + "B";
-      $("editorStatus").style.color = "";
-      $("editor").value = data.content;
-      $("editor").disabled = false;
-      $("editorDot").hidden = true;
-      updateEditorGutter();
-      updateCursorPos();
-      showEditorBanner("");
-      renderFiles();
-      showTab("editor");
-    }).catch(function (err) {
-      setStat("cannot open file: " + err.message, "err");
-    });
-  }
-
-  function saveFile() {
-    if (!state.openFile) return;
-    api("/api/file", { method: "POST", body: { path: state.openFile, content: $("editor").value } }).then(function (data) {
-      state.editorDirty = false;
-      $("editorDot").hidden = true;
-      if (data.warning) {
-        $("editorStatus").textContent = "saved with warning";
-        $("editorStatus").style.color = "var(--warn)";
-        showEditorBanner("Syntax warning: " + data.warning, "warn");
-      } else {
-        $("editorStatus").textContent = "saved (" + data.bytes + " bytes)";
-        $("editorStatus").style.color = "var(--ok)";
-        showEditorBanner("");
-      }
-      refreshFiles();
-      refreshTasks();
-    }).catch(function (err) {
-      $("editorStatus").textContent = "save failed";
-      $("editorStatus").style.color = "var(--err)";
-      showEditorBanner("Save failed: " + err.message, "warn");
-    });
-  }
-
-  function reloadFile() {
-    if (!state.openFile) return;
-    if (state.editorDirty && !window.confirm("Discard unsaved changes?")) return;
-    openFile(state.openFile);
-  }
-
-  function checkImpact() {
-    if (!state.openFile) return;
-    api("/api/impact?path=" + encodeURIComponent(state.openFile)).then(function (data) {
-      var parts = ["Impact for " + state.openFile + ":"];
-      parts.push("deps=" + ((data.dependencies || []).join(", ") || "none"));
-      parts.push("direct dependents=" + ((data.direct || []).join(", ") || "none"));
-      if (data.transitive && data.transitive.length) parts.push("transitive=" + data.transitive.join(", "));
-      if (data.affected_tests && data.affected_tests.length) parts.push("tests=" + data.affected_tests.join(", "));
-      showEditorBanner(parts.join("  |  "), "ok");
-    }).catch(function (err) {
-      showEditorBanner("Impact error: " + err.message, "warn");
-    });
-  }
-
-  // ---------- code intelligence & memory ----------
-  function runCodeSearch(query) {
-    var box = $("searchResults");
-    box.innerHTML = "";
-    query = (query || "").trim();
-    if (!query) return;
-    api("/api/search?q=" + encodeURIComponent(query)).then(function (data) {
-      var matches = data.matches || [];
-      if (!matches.length) {
-        box.appendChild(el("div", "muted", "No relevant files found."));
-        return;
-      }
-      matches.forEach(function (m) {
-        var row = el("div", "intel-row clickable");
-        var head = el("div", "row-head");
-        head.appendChild(el("span", "path", m.path));
-        head.appendChild(el("span", "score", "score " + m.score));
-        row.appendChild(head);
-        if (m.matched && m.matched.length) {
-          row.appendChild(el("div", "meta", "matched: " + m.matched.join(", ")));
-        }
-        row.addEventListener("click", function () { openFile(m.path); });
-        box.appendChild(row);
-      });
-    }).catch(function (err) {
-      box.appendChild(el("div", "muted", "Search error: " + err.message));
-    });
-  }
-
-  function refreshIndex() {
-    var box = $("archSummary");
-    box.innerHTML = "";
-    api("/api/index").then(function (data) {
-      box.appendChild(el("div", "intel-row", data.summary || ""));
-      var arch = data.architecture || {};
-      if (arch.hubs && arch.hubs.length) {
-        var hubsRow = el("div", "intel-row");
-        hubsRow.appendChild(el("strong", "", "Core hub modules: "));
-        hubsRow.appendChild(document.createTextNode(
-          arch.hubs.map(function (h) { return h[0] + " (" + h[1] + " refs)"; }).join(", ")
-        ));
-        box.appendChild(hubsRow);
-      }
-      if (arch.cycles && arch.cycles.length) {
-        var cycRow = el("div", "intel-row");
-        cycRow.appendChild(el("strong", "", "Circular imports: "));
-        cycRow.appendChild(document.createTextNode(
-          arch.cycles.map(function (c) { return c.join(" → "); }).join(" | ")
-        ));
-        box.appendChild(cycRow);
-      } else {
-        box.appendChild(el("div", "intel-row meta", "No circular imports detected."));
-      }
-    }).catch(function (err) {
-      box.appendChild(el("div", "muted", "Index error: " + err.message));
-    });
-  }
-
-  function refreshMemory() {
-    var box = $("memoryList");
-    box.innerHTML = "";
-    api("/api/memory").then(function (data) {
-      var notes = data.notes || {};
-      var arch = data.architecture || {};
-      var prefs = data.preferences || {};
-      var empty = true;
-      Object.keys(arch).sort().forEach(function (k) {
-        empty = false;
-        var row = el("div", "intel-row");
-        var head = el("div", "row-head");
-        head.appendChild(el("span", "path", "[arch] " + k));
-        row.appendChild(head);
-        row.appendChild(el("div", "meta", arch[k]));
-        box.appendChild(row);
-      });
-      Object.keys(prefs).sort().forEach(function (k) {
-        empty = false;
-        var row = el("div", "intel-row");
-        row.appendChild(el("span", "path", "[pref] " + k + ": "));
-        row.appendChild(document.createTextNode(prefs[k]));
-        box.appendChild(row);
-      });
-      Object.keys(notes).sort().forEach(function (k) {
-        empty = false;
-        var row = el("div", "intel-row");
-        var head = el("div", "row-head");
-        head.appendChild(el("span", "path", k));
-        var del = el("button", "ghost small", "Delete");
-        del.type = "button";
-        del.addEventListener("click", function () {
-          api("/api/memory", { method: "POST", body: { action: "delete", key: k } })
-            .then(refreshMemory).catch(function () {});
-        });
-        head.appendChild(del);
-        row.appendChild(head);
-        row.appendChild(el("div", "meta", notes[k]));
-        box.appendChild(row);
-      });
-      if (empty) box.appendChild(el("div", "muted", "No saved memory notes yet."));
-    }).catch(function (err) {
-      box.appendChild(el("div", "muted", "Memory error: " + err.message));
-    });
-  }
-
-  function refreshRuntimeMeta() {
-    api("/api/stats").then(function (data) {
-      var cache = data.cache || {};
-      var mem = data.memory || {};
-      $("runtimeMeta").textContent =
-        "v" + (data.version || "?") +
-        " · cache " + (cache.hits || 0) + "h/" + (cache.misses || 0) + "m" +
-        " · mem " + (mem.notes || 0) + "n/" + (mem.tasks || 0) + "t";
-    }).catch(function () {});
-  }
-
-  // ---------- tasks ----------
-  function refreshTasks() {
-    return api("/api/tasks").then(function (data) {
-      state.tasks = data.tasks || [];
-      renderTasks();
-    }).catch(function () {});
-  }
-
-  function renderTasks() {
-    var filter = ($("taskFilter").value || "").trim().toLowerCase();
-    var list = $("taskList");
-    list.innerHTML = "";
-    var shown = state.tasks.filter(function (t) {
-      if (!filter) return true;
-      return (t.prompt || "").toLowerCase().indexOf(filter) !== -1 ||
-             (t.status || "").toLowerCase().indexOf(filter) !== -1;
-    });
-    if (!shown.length) {
-      list.appendChild(el("div", "muted", state.tasks.length ? "No tasks match." : "No tasks yet."));
+    showView("code");
+    $("diffPane").hidden = true;
+    $("codeEditorPane").style.display = "flex";
+    var existing = getTab(path);
+    if (existing) {
+      state.activeTabPath = path;
+      renderTabs();
+      syncEditorToActiveTab();
       return;
     }
-    shown.slice(0, 15).forEach(function (task) {
-      var row = el("div", "task-row");
-      row.appendChild(el("div", "t", task.prompt || "(no prompt)"));
-      var meta = el("div", "meta");
-      meta.appendChild(el("span", "badge " + (task.status || ""), task.status || "done"));
-      if (task.mode) meta.appendChild(el("span", "", task.mode));
-      var st = task.stats || {};
-      if (st.total_tokens) meta.appendChild(el("span", "", st.total_tokens + "t"));
-      row.appendChild(meta);
-      row.title = task.summary || "";
-      row.addEventListener("click", function () {
-        showTab("chat");
-        addToFeed(el("div", "bubble user", task.prompt || ""));
-        var wrap = el("div", "report");
-        var md = "## Summary\n" + (task.summary || "(no summary)") + "\n\n**Status:** " + (task.status || "");
-        if (task.changed && task.changed.length) md += "\n\n## Changed files\n" + task.changed.map(function (f) { return "- " + f; }).join("\n");
-        renderReport(wrap, md);
-        addToFeed(wrap);
-      });
-      list.appendChild(row);
+    api("/api/file?path=" + encodeURIComponent(path)).then(function (data) {
+      var content = data.content || "";
+      state.openTabs.push({ path: path, content: content, savedContent: content, dirty: false });
+      state.activeTabPath = path;
+      renderTabs();
+      syncEditorToActiveTab();
+      $("editorBanner").hidden = true;
+    }).catch(function (err) { toast("Open failed: " + err.message, "err"); });
+  }
+
+  function saveActiveFile() {
+    var tab = getTab(state.activeTabPath);
+    if (!tab) return;
+    api("/api/file", { method: "POST", body: { path: tab.path, content: tab.content } })
+      .then(function (data) {
+        tab.savedContent = tab.content;
+        tab.dirty = false;
+        renderTabs();
+        syncEditorToActiveTab();
+        var banner = $("editorBanner");
+        if (data.warning) {
+          banner.hidden = false;
+          banner.className = "editor-banner warn";
+          banner.textContent = data.warning;
+        } else {
+          banner.hidden = false;
+          banner.className = "editor-banner ok";
+          banner.textContent = "Saved " + tab.path;
+          setTimeout(function () { banner.hidden = true; }, 2200);
+        }
+        toast("Saved " + tab.path, "ok");
+      }).catch(function (err) { toast("Save failed: " + err.message, "err"); });
+  }
+
+  function openDiffForFile(path) {
+    showView("code");
+    $("codeEditorPane").style.display = "none";
+    $("diffPane").hidden = false;
+    api("/api/diff").then(function (data) {
+      state.diffFiles = data.files || [];
+      renderDiffFileStrip();
+      var target = path || (state.diffFiles[0] ? state.diffFiles[0].path : null);
+      if (target) loadFileDiff(target);
+      else {
+        $("diffSourceChip").textContent = data.is_git ? "clean" : "no backups";
+        $("diffUnified").innerHTML = "";
+        $("diffUnified").appendChild(el("div", "diff-line meta", "No modified files detected."));
+      }
+    }).catch(function (err) { toast("Diff failed: " + err.message, "err"); });
+  }
+
+  function renderDiffFileStrip() {
+    var strip = $("diffFileStrip");
+    strip.innerHTML = "";
+    state.diffFiles.forEach(function (f) {
+      var btn = el("button", "chip" + (state.activeDiffPath === f.path ? " info" : ""), (f.status || "M") + " " + f.path);
+      btn.type = "button";
+      btn.addEventListener("click", function () { loadFileDiff(f.path); });
+      strip.appendChild(btn);
     });
   }
 
-  // ---------- terminal ----------
-  function runTerminal(command, confirm) {
-    if (!confirm && command) {
-      if (!state.termHistory.length || state.termHistory[state.termHistory.length - 1] !== command) {
-        state.termHistory.push(command);
-        if (state.termHistory.length > 50) state.termHistory.shift();
+  function loadFileDiff(path) {
+    state.activeDiffPath = path;
+    renderDiffFileStrip();
+    api("/api/diff?path=" + encodeURIComponent(path)).then(function (d) {
+      $("diffSourceChip").textContent = d.source + " · " + d.path;
+      var uni = $("diffUnified");
+      uni.innerHTML = "";
+      var lines = (d.unified || "").split("\n");
+      if (!d.unified) {
+        uni.appendChild(el("div", "diff-line meta", "No line differences against " + d.source + "."));
+      } else {
+        lines.forEach(function (line) {
+          var cls = line.indexOf("@@") === 0 ? "hunk" : line.indexOf("+++") === 0 || line.indexOf("---") === 0 ? "meta" : line[0] === "+" ? "add" : line[0] === "-" ? "del" : "";
+          uni.appendChild(el("div", "diff-line " + cls, line));
+        });
       }
+      var bef = $("diffBefore"), aft = $("diffAfter");
+      bef.innerHTML = ""; aft.innerHTML = "";
+      bef.appendChild(el("pre", "diff-body", d.before || "(empty)"));
+      aft.appendChild(el("pre", "diff-body", d.after || "(empty)"));
+    }).catch(function (err) { toast(err.message, "err"); });
+  }
+
+  function runTerminal(cmd, confirmed) {
+    var out = $("termOut");
+    out.textContent += "$ " + cmd + "\n";
+    if (!confirmed) {
+      state.termHistory.push(cmd);
       state.termHistIdx = state.termHistory.length;
     }
-    var out = $("termOut");
-    out.textContent += "$ " + command + "\n";
-    out.scrollTop = out.scrollHeight;
-    api("/api/terminal", { method: "POST", body: { command: command, confirm: !!confirm } })
+    api("/api/terminal", { method: "POST", body: { command: cmd, confirm: !!confirmed } })
       .then(function (data) {
         if (data.needs_confirm) {
-          if (window.confirm("This command looks destructive:\n\n" + command + "\n\nRun it anyway?")) {
-            runTerminal(command, true);
+          if (window.confirm("This command looks destructive:\n\n" + cmd + "\n\nRun it anyway?")) {
+            runTerminal(cmd, true);
           } else {
-            out.textContent += "(cancelled)\n";
+            out.textContent += "[cancelled]\n";
           }
-        } else {
-          out.textContent += (data.output || "(no output)") + "\n\n";
+          return;
+        }
+        if (data.output) out.textContent += data.output + (data.output.endsWith("\n") ? "" : "\n");
+        if (data.exit_code !== undefined && data.exit_code !== 0) {
+          out.textContent += "[exit " + data.exit_code + "]\n";
         }
         out.scrollTop = out.scrollHeight;
-      })
-      .catch(function (err) {
-        out.textContent += "Error: " + err.message + "\n\n";
-        out.scrollTop = out.scrollHeight;
+      }).catch(function (err) {
+        out.textContent += "[error] " + err.message + "\n";
       });
   }
 
-  // ---------- settings ----------
-  function loadModels() {
-    var provider = $("providerSelect").value;
-    if (!provider) return;
-    api("/api/models?provider=" + encodeURIComponent(provider)).then(function (data) {
-      var list = $("modelList");
-      list.innerHTML = "";
-      (data.models || []).forEach(function (name) {
-        var option = document.createElement("option");
-        option.value = name;
-        list.appendChild(option);
-      });
-    }).catch(function () {});
-    updateActiveModel();
-  }
-
-  function updateExecBadge(mode, localOnly) {
-    var badge = $("execBadge");
-    if (!badge) return;
-    var isLocal = mode === "local";
-    badge.textContent = isLocal ? (localOnly ? "LOCAL · PRIV" : "LOCAL") : "CLOUD";
-    badge.className = "exec-badge " + (isLocal ? "local" : "cloud");
-    badge.title = isLocal
-      ? "Prompts stay on your configured local Ollama server"
-      : "Prompts are sent to the selected cloud provider API";
-  }
-
-  function updateActiveModel() {
-    var provider = $("providerSelect").value;
-    var resolved = provider;
-    if (provider === "auto" && state.info && state.info.providers) {
-      resolved = "ollama";
-      ["anthropic", "openai", "gemini"].forEach(function (name) {
-        if (resolved === "ollama" && state.info.providers[name] && state.info.providers[name].ready) resolved = name;
-      });
-    }
-    var meta = state.info && state.info.providers ? state.info.providers[resolved] : null;
-    var localOnly = !!(state.info && state.info.settings && state.info.settings.local_only);
-    if (localOnly) resolved = "ollama";
-    var model = $("modelInput").value.trim() || (meta ? meta.default_model : "");
-    $("modelInput").placeholder = meta ? meta.default_model : "default";
-    $("activeModel").textContent = resolved + " / " + model;
-    var isLocal = meta ? !!meta.is_local : resolved === "ollama";
-    updateExecBadge(isLocal ? "local" : "cloud", localOnly);
-  }
-
-  // ---------- local ai / ollama ----------
-  var pullState = { id: null, timer: null };
-
-  function fillOllamaConfig(settings) {
-    if (!settings) return;
-    $("cfgOllamaHost").value = settings.ollama_host || "";
-    $("cfgOllamaTemp").value = settings.ollama_temperature !== undefined ? settings.ollama_temperature : 0.2;
-    $("cfgOllamaTopP").value = settings.ollama_top_p !== undefined ? settings.ollama_top_p : 0.9;
-    $("cfgOllamaCtx").value = settings.ollama_num_ctx || 0;
-    $("cfgOllamaMaxTok").value = settings.ollama_max_tokens || 4096;
-    $("cfgOllamaTimeout").value = settings.ollama_timeout || 600;
-    $("cfgOllamaKeepAlive").value = settings.ollama_keep_alive || "5m";
-    $("cfgOllamaParallel").value = settings.ollama_parallel || 1;
-    $("cfgOllamaToolMode").value = settings.ollama_tool_mode || "auto";
-    $("cfgLocalOnly").checked = !!settings.local_only;
-  }
-
-  function refreshOllamaPanel() {
+  // ---------- AI Model Control Center ----------
+  function refreshModelsCenter() {
+    renderCloudProviders();
     loadOllamaStatus();
     loadHardwareInfo();
     loadOllamaModels();
   }
 
-  function loadOllamaStatus() {
-    var box = $("ollamaStatusBody");
+  function renderCloudProviders() {
+    var box = $("cloudProvidersList");
     box.innerHTML = "";
-    box.appendChild(el("div", "muted", "Checking Ollama…"));
-    return api("/api/ollama/status").then(function (st) {
-      box.innerHTML = "";
-      var row = el("div", "intel-row");
-      var head = el("div", "row-head");
-      head.appendChild(el("span", "path", st.url));
-      head.appendChild(el("span", "tier-chip " + (st.running ? "" : "warn"),
-        st.running ? ("running" + (st.version ? " v" + st.version : "")) : "offline"));
+    var provs = (state.info && state.info.providers) || {};
+    ["anthropic", "openai", "gemini"].forEach(function (name) {
+      var p = provs[name];
+      if (!p) return;
+      var row = el("div", "item-row");
+      var head = el("div", "item-row-head");
+      head.appendChild(el("span", "item-path", name));
+      var actions = el("div", "row-actions");
+      actions.appendChild(el("span", "chip " + (p.ready ? "ok" : "warn"), p.ready ? "configured" : "no key"));
+      if (p.ready) {
+        var btn = el("button", "ghost small", "Use");
+        btn.type = "button";
+        btn.addEventListener("click", function () {
+          $("providerSelect").value = name;
+          $("modelInput").value = "";
+          updateActiveModelUI();
+          loadModelsDropdown();
+          toast("Switched provider to " + name, "ok");
+        });
+        actions.appendChild(btn);
+      }
+      head.appendChild(actions);
       row.appendChild(head);
-      row.appendChild(el("div", "meta",
-        "CLI installed: " + (st.installed ? "yes" : "no") +
-        " · Local endpoint: " + (st.is_local ? "yes (private)" : "no (remote URL)") +
-        " · Installed models: " + (st.models_count || 0) +
-        " · Loaded in memory: " + (st.running_count || 0)));
-      if (st.guidance) row.appendChild(el("div", "meta", st.guidance));
+      row.appendChild(el("div", "item-meta", "default: " + p.default_model + " · env: " + p.key_env));
       box.appendChild(row);
-    }).catch(function (err) {
-      box.innerHTML = "";
-      box.appendChild(el("div", "intel-row", "Error checking Ollama: " + err.message));
     });
+  }
+
+  function loadOllamaStatus() {
+    return api("/api/ollama/status").then(function (st) {
+      $("kpiOllamaState").textContent = st.running ? ("v" + (st.version || "online")) : "Offline";
+      var scopeLabel = st.host_scope || (st.is_local ? "local" : "public");
+      $("kpiOllamaMeta").textContent = st.url + " [" + scopeLabel + "]" + (st.running ? " · " + st.models_count + " models" : " · not reachable");
+      if ($("endpointScopeChip")) {
+        $("endpointScopeChip").textContent = "endpoint: " + scopeLabel;
+        $("endpointScopeChip").className = "chip " + (scopeLabel === "public" ? "warn" : "ok");
+      }
+      if (st.guidance && !st.running) {
+        $("ollamaModelsList").innerHTML = "";
+        $("ollamaModelsList").appendChild(el("div", "item-row", st.guidance));
+      }
+    }).catch(function () {});
   }
 
   function loadHardwareInfo() {
@@ -956,130 +1106,115 @@
       var rec = data.recommendations || {};
       var g = hw.gpu || {};
       box.innerHTML = "";
-      var row = el("div", "intel-row");
-      var ram = hw.ram_total_gb ? (hw.ram_total_gb + " GB RAM (" + (hw.ram_available_gb || "?") + " GB free)") : "RAM unknown";
-      var gpu = g.available
-        ? ((g.name || g.vendor || "GPU") + (g.vram_gb ? " (" + g.vram_gb + " GB VRAM)" : "") + " · " + (g.backend || "GPU"))
-        : "No dedicated GPU detected (CPU mode)";
-      row.appendChild(el("div", "path", (hw.os || "OS") + " · " + (hw.cpu_count || "?") + " CPU cores · " + ram));
-      row.appendChild(el("div", "meta", "Compute: " + gpu + (hw.disk_free_gb ? " · Free disk: " + hw.disk_free_gb + " GB" : "")));
-      row.appendChild(el("div", "meta", "Recommended tier: " + (rec.tier || "?") +
-        " · Suggested ctx: " + (rec.recommended_ctx || 4096) + " tokens · Parallel: " + (rec.recommended_parallel || 1)));
-      if (rec.execution_guidance) row.appendChild(el("div", "meta", rec.execution_guidance));
-      box.appendChild(row);
-      (rec.recommended_models || []).forEach(function (item) {
-        var r = el("div", "intel-row");
-        var h = el("div", "row-head");
-        h.appendChild(el("span", "path", item.name));
-        var useBtn = el("button", "ghost small", "Pull");
-        useBtn.type = "button";
-        useBtn.addEventListener("click", function () {
-          $("pullModelInput").value = item.name;
-          startPull(item.name);
-        });
-        h.appendChild(useBtn);
+      var main = el("div", "item-row");
+      main.appendChild(el("div", "item-path",
+        (hw.os || "OS") + " · " + (hw.cpu_count || "?") + " cores · " + (hw.ram_total_gb || "?") + " GB RAM"));
+      var compute = g.available ? ((g.name || g.vendor) + (g.vram_gb ? " (" + g.vram_gb + " GB VRAM)" : "")) : "CPU only (no GPU detected)";
+      main.appendChild(el("div", "item-meta", compute + " · tier: " + rec.tier + " · ctx: " + rec.recommended_ctx));
+      if (rec.execution_guidance) main.appendChild(el("div", "item-meta", rec.execution_guidance));
+      box.appendChild(main);
+      if (rec.skipped_models && rec.skipped_models.length) {
+        var skip = el("div", "item-row");
+        skip.appendChild(el("div", "item-meta", "Filtered to prevent OOM/disk exhaustion: " +
+          rec.skipped_models.map(function (s) { return s.name + " (" + s.reason + ")"; }).join(", ")));
+        box.appendChild(skip);
+      }
+      (rec.recommended_models || []).forEach(function (m) {
+        var r = el("div", "item-row");
+        var h = el("div", "item-row-head");
+        h.appendChild(el("span", "item-path", m.name));
+        var pull = el("button", "ghost small", "Pull");
+        pull.type = "button";
+        pull.addEventListener("click", function () { $("pullModelInput").value = m.name; startPull(m.name); });
+        h.appendChild(pull);
         r.appendChild(h);
-        r.appendChild(el("div", "meta", (item.size_label || "") + (item.ram_gb ? " (~" + item.ram_gb + " GB RAM)" : "") + " — " + (item.note || "")));
+        r.appendChild(el("div", "item-meta", (m.size_label || "") + " — " + (m.note || "")));
         box.appendChild(r);
       });
-    }).catch(function () {
-      box.textContent = "Could not detect hardware info.";
-    });
+    }).catch(function () { box.textContent = "Hardware detection unavailable."; });
   }
 
   function loadOllamaModels() {
     var box = $("ollamaModelsList");
-    var meta = $("ollamaModelsMeta");
     return api("/api/ollama/models").then(function (data) {
       var models = data.models || [];
-      var running = data.running || [];
-      meta.textContent = models.length + " installed · " + running.length + " loaded";
+      $("ollamaModelsMeta").textContent = models.length + " installed · " + (data.running || []).length + " loaded";
       box.innerHTML = "";
       if (!models.length) {
-        box.appendChild(el("div", "muted", "No local models installed yet. Pull a model above to get started."));
+        box.appendChild(el("div", "faint mono", "No local models installed yet. Pull one above."));
         return;
       }
       models.forEach(function (m) {
-        var row = el("div", "intel-row");
-        var head = el("div", "row-head");
-        var title = el("span", "path", m.name);
-        head.appendChild(title);
-        var actions = el("div", "model-actions");
-        if (m.loaded) {
-          actions.appendChild(el("span", "tier-chip loaded", "loaded · " + (m.processor || "CPU")));
-        }
+        var row = el("div", "item-row");
+        var head = el("div", "item-row-head");
+        head.appendChild(el("span", "item-path", m.name));
+      var actions = el("div", "row-actions");
+        if (m.loaded) actions.appendChild(el("span", "chip info", "loaded · " + (m.processor || "CPU") + (m.gpu_percent ? " " + m.gpu_percent + "%" : "")));
+        var loadBtn = el("button", "ghost small", m.loaded ? "Unload" : "Load");
+        loadBtn.type = "button";
+        loadBtn.addEventListener("click", function () {
+          loadBtn.disabled = true;
+          var ep = m.loaded ? "/api/ollama/unload" : "/api/ollama/load";
+          api(ep, { method: "POST", body: { name: m.name } })
+            .then(function () {
+              toast((m.loaded ? "Unloaded " : "Loaded ") + m.name, "ok");
+              loadOllamaModels();
+              loadOllamaStatus();
+            })
+            .catch(function (err) { toast(err.message, "err"); })
+            .finally(function () { loadBtn.disabled = false; });
+        });
         var useBtn = el("button", "primary small", "Use");
         useBtn.type = "button";
         useBtn.addEventListener("click", function () {
           $("providerSelect").value = "ollama";
           $("modelInput").value = m.name;
-          api("/api/settings", { method: "POST", body: { provider: "ollama", model: m.name } })
-            .then(function () {
-              if (state.info && state.info.settings) {
-                state.info.settings.provider = "ollama";
-                state.info.settings.model = m.name;
-              }
-              updateActiveModel();
-              setStat("model: " + m.name, "ok");
-            }).catch(function () {});
+          api("/api/settings", { method: "POST", body: { provider: "ollama", model: m.name } }).then(function () {
+            if (state.info && state.info.settings) { state.info.settings.provider = "ollama"; state.info.settings.model = m.name; }
+            state.modelCtx = m.context_length || state.modelCtx;
+            updateActiveModelUI();
+            renderRail();
+            toast("Active model: " + m.name, "ok");
+          });
         });
         var infoBtn = el("button", "ghost small", "Info");
         infoBtn.type = "button";
-        infoBtn.addEventListener("click", function () { showOllamaModelInfo(m.name); });
+        infoBtn.addEventListener("click", function () { showModelInfo(m.name); });
         var delBtn = el("button", "danger small", "Delete");
         delBtn.type = "button";
-        delBtn.addEventListener("click", function () { deleteOllamaModel(m.name); });
-        actions.appendChild(useBtn);
-        actions.appendChild(infoBtn);
-        actions.appendChild(delBtn);
+        delBtn.addEventListener("click", function () {
+          if (!window.confirm("Delete local Ollama model '" + m.name + "'?")) return;
+          api("/api/ollama/delete", { method: "POST", body: { name: m.name, confirm: true } })
+            .then(function () { toast("Deleted " + m.name, "ok"); loadOllamaModels(); loadOllamaStatus(); loadModelsDropdown(); })
+            .catch(function (err) { toast(err.message, "err"); });
+        });
+        actions.appendChild(loadBtn); actions.appendChild(useBtn); actions.appendChild(infoBtn); actions.appendChild(delBtn);
         head.appendChild(actions);
         row.appendChild(head);
-        var details = [m.size_label || ""];
-        if (m.family) details.push(m.family);
-        if (m.parameter_size) details.push(m.parameter_size);
-        if (m.quantization_level) details.push(m.quantization_level);
-        if (m.loaded && m.context_length) details.push("ctx " + m.context_length);
-        row.appendChild(el("div", "meta", details.filter(Boolean).join(" · ")));
+        row.appendChild(el("div", "item-meta", [m.size_label, m.family, m.parameter_size, m.quantization_level].filter(Boolean).join(" · ")));
         box.appendChild(row);
       });
-    }).catch(function (err) {
-      meta.textContent = "offline";
-      box.innerHTML = "";
-      box.appendChild(el("div", "intel-row", err.message));
-    });
+    }).catch(function () {});
   }
 
-  function showOllamaModelInfo(name) {
+  function showModelInfo(name) {
     $("ollamaInfoCard").hidden = false;
     $("ollamaInfoTitle").textContent = "Model Info — " + name;
     $("ollamaInfoBody").textContent = "Loading /api/show…";
-    api("/api/ollama/show?name=" + encodeURIComponent(name)).then(function (data) {
-      var lines = [
-        "Name:            " + data.name,
-        "Family:          " + (data.family || "?"),
-        "Parameters:      " + (data.parameter_size || "?"),
-        "Quantization:    " + (data.quantization_level || "?"),
-        "Context window:  " + (data.context_length || "unknown"),
-        "Capabilities:    " + ((data.capabilities || []).join(", ") || "not reported"),
-        "Native tools:    " + (data.supports_tools === true ? "yes" : data.supports_tools === false ? "no (Forge will use structured fallback)" : "unknown")
-      ];
-      if (data.parameters) lines.push("\nDefault parameters:\n" + data.parameters);
-      $("ollamaInfoBody").textContent = lines.join("\n");
-    }).catch(function (err) {
-      $("ollamaInfoBody").textContent = "Error: " + err.message;
-    });
-  }
-
-  function deleteOllamaModel(name) {
-    if (!window.confirm("Delete local Ollama model '" + name + "'? This frees disk space and can be re-downloaded later.")) return;
-    api("/api/ollama/delete", { method: "POST", body: { name: name, confirm: true } })
-      .then(function () {
-        loadOllamaModels();
-        loadOllamaStatus();
-        loadModels();
-      }).catch(function (err) {
-        window.alert("Delete failed: " + err.message);
-      });
+    api("/api/ollama/show?name=" + encodeURIComponent(name)).then(function (d) {
+      if (d.context_length) state.modelCtx = d.context_length;
+      $("ollamaInfoBody").textContent = [
+        "Name:            " + d.name,
+        "Family:          " + (d.family || "?"),
+        "Parameters:      " + (d.parameter_size || "?"),
+        "Quantization:    " + (d.quantization_level || "?"),
+        "Context window:  " + (d.context_length || "unknown"),
+        "Capabilities:    " + ((d.capabilities || []).join(", ") || "not reported"),
+        "Native tools:    " + (d.supports_tools === true ? "yes" : d.supports_tools === false ? "no (structured fallback enabled)" : "unknown"),
+        d.parameters ? "\nDefault parameters:\n" + d.parameters : ""
+      ].join("\n");
+      renderRail();
+    }).catch(function (err) { $("ollamaInfoBody").textContent = "Error: " + err.message; });
   }
 
   function startPull(name) {
@@ -1091,7 +1226,7 @@
     $("pullModelBtn").disabled = true;
     $("cancelPullBtn").hidden = false;
     api("/api/ollama/pull", { method: "POST", body: { name: name } }).then(function (job) {
-      pullState.id = job.id;
+      state.pullJobId = job.id;
       pollPull();
     }).catch(function (err) {
       $("pullLabel").textContent = "Error: " + err.message;
@@ -1101,167 +1236,433 @@
   }
 
   function pollPull() {
-    if (!pullState.id) return;
-    api("/api/ollama/pull?id=" + encodeURIComponent(pullState.id)).then(function (job) {
+    if (!state.pullJobId) return;
+    api("/api/ollama/pull?id=" + encodeURIComponent(state.pullJobId)).then(function (job) {
       $("pullFill").style.width = (job.percent || 0) + "%";
-      var label = (job.status || "") + " · " + (job.percent || 0) + "%";
-      if (job.total > 0) label += " (" + job.completed_label + " / " + job.total_label + ")";
-      if (job.error) label += " — " + job.error;
-      $("pullLabel").textContent = label;
+      $("pullLabel").textContent = job.status + " · " + job.percent + "%" +
+        (job.total > 0 ? " (" + job.completed_label + " / " + job.total_label + ")" : "") +
+        (job.error ? " — " + job.error : "");
       if (job.done) {
-        pullState.id = null;
+        state.pullJobId = null;
         $("pullModelBtn").disabled = false;
         $("cancelPullBtn").hidden = true;
-        loadOllamaModels();
-        loadOllamaStatus();
-        loadModels();
+        toast(job.error ? ("Pull failed: " + job.error) : ("Downloaded " + job.model), job.error ? "err" : "ok");
+        loadOllamaModels(); loadOllamaStatus(); loadModelsDropdown();
       } else {
-        pullState.timer = setTimeout(pollPull, 350);
+        state.pullTimer = setTimeout(pollPull, 350);
       }
-    }).catch(function (err) {
-      $("pullLabel").textContent = "Error: " + err.message;
-      $("pullModelBtn").disabled = false;
-      $("cancelPullBtn").hidden = true;
+    }).catch(function () {});
+  }
+
+  function fillOllamaConfig(s) {
+    if (!s) return;
+    $("cfgOllamaHost").value = s.ollama_host || "";
+    $("cfgOllamaTemp").value = s.ollama_temperature !== undefined ? s.ollama_temperature : 0.2;
+    $("cfgOllamaTopP").value = s.ollama_top_p !== undefined ? s.ollama_top_p : 0.9;
+    $("cfgOllamaCtx").value = s.ollama_num_ctx || 0;
+    $("cfgOllamaMaxTok").value = s.ollama_max_tokens || 4096;
+    $("cfgOllamaTimeout").value = s.ollama_timeout || 600;
+    $("cfgOllamaKeepAlive").value = s.ollama_keep_alive || "5m";
+    $("cfgOllamaParallel").value = s.ollama_parallel || 1;
+    $("cfgOllamaToolMode").value = s.ollama_tool_mode || "auto";
+    $("cfgLocalOnly").checked = !!s.local_only;
+    if ($("quickLocalOnlyToggle")) $("quickLocalOnlyToggle").checked = !!s.local_only;
+  }
+
+  // ---------- Intelligence (Search, Architecture, Memory) ----------
+  function refreshIndex() {
+    api("/api/index").then(function (data) {
+      var box = $("archSummary");
+      box.innerHTML = "";
+      var arch = data.architecture || {};
+      var row = el("div", "item-row");
+      row.appendChild(el("div", "item-path", (arch.files_count || 0) + " files indexed"));
+      if (arch.summary) row.appendChild(el("div", "item-meta", arch.summary));
+      box.appendChild(row);
+      (arch.cycles || []).forEach(function (c) {
+        box.appendChild(el("div", "item-row", "Cycle: " + (Array.isArray(c) ? c.join(" → ") : String(c))));
+      });
+    }).catch(function () {});
+  }
+
+  function runCodeSearch(q) {
+    q = (q || "").trim();
+    if (!q) return;
+    api("/api/search?q=" + encodeURIComponent(q)).then(function (data) {
+      var box = $("searchResults");
+      box.innerHTML = "";
+      (data.results || []).forEach(function (r) {
+        var row = el("div", "item-row clickable");
+        var h = el("div", "item-row-head");
+        h.appendChild(el("span", "item-path", r.path));
+        h.appendChild(el("span", "chip ok", Number(r.score || 0).toFixed(2)));
+        row.appendChild(h);
+        if (r.summary) row.appendChild(el("div", "item-meta", r.summary));
+        row.addEventListener("click", function () { openFile(r.path); });
+        box.appendChild(row);
+      });
+    }).catch(function () {});
+  }
+
+  function refreshMemory() {
+    api("/api/memory").then(function (data) {
+      var box = $("memoryList");
+      box.innerHTML = "";
+      var notes = data.notes || {};
+      Object.keys(notes).forEach(function (k) {
+        var row = el("div", "item-row");
+        var h = el("div", "item-row-head");
+        h.appendChild(el("span", "item-path", k));
+        var del = el("button", "danger small", "Delete");
+        del.type = "button";
+        del.addEventListener("click", function () {
+          api("/api/memory", { method: "POST", body: { action: "delete", key: k } }).then(refreshMemory);
+        });
+        h.appendChild(del);
+        row.appendChild(h);
+        row.appendChild(el("div", "item-meta", String(notes[k])));
+        box.appendChild(row);
+      });
+    }).catch(function () {});
+  }
+
+  function refreshRuntimeMeta() {
+    api("/api/stats").then(function (data) {
+      $("runtimeMeta").textContent = JSON.stringify(data, null, 2);
+    }).catch(function () {});
+  }
+
+  // ---------- Tasks & Models Dropdown ----------
+  function refreshTasks() {
+    return api("/api/tasks").then(function (data) {
+      state.tasks = data.tasks || [];
+      $("taskCountLabel").textContent = String(state.tasks.length);
+      renderTasks();
+    }).catch(function () {});
+  }
+
+  function renderTasks() {
+    var q = ($("taskFilter").value || "").trim().toLowerCase();
+    var box = $("taskList");
+    box.innerHTML = "";
+    state.tasks.filter(function (t) { return !q || (t.task || "").toLowerCase().indexOf(q) !== -1; }).slice(0, 40).forEach(function (t) {
+      var btn = el("button", "task-item");
+      btn.type = "button";
+      btn.appendChild(el("div", "task-item-title", t.task || "(untitled task)"));
+      var meta = el("div", "task-item-meta");
+      meta.appendChild(el("span", "status-dot " + (t.status || "")));
+      meta.appendChild(document.createTextNode((t.mode || "solo") + " · " + (t.status || "done")));
+      btn.appendChild(meta);
+      btn.addEventListener("click", function () {
+        showView("workspace");
+        clearEmptyState();
+        var rc = el("div", "report-card");
+        renderReport(rc, t.report || t.summary || t.task);
+        $("feed").innerHTML = "";
+        $("feed").appendChild(rc);
+      });
+      box.appendChild(btn);
     });
   }
 
-  function saveOllamaConfig() {
-    var payload = {
-      ollama_host: $("cfgOllamaHost").value.trim(),
-      ollama_temperature: parseFloat($("cfgOllamaTemp").value),
-      ollama_top_p: parseFloat($("cfgOllamaTopP").value),
-      ollama_num_ctx: parseInt($("cfgOllamaCtx").value, 10) || 0,
-      ollama_max_tokens: parseInt($("cfgOllamaMaxTok").value, 10) || 4096,
-      ollama_timeout: parseInt($("cfgOllamaTimeout").value, 10) || 600,
-      ollama_keep_alive: $("cfgOllamaKeepAlive").value.trim() || "5m",
-      ollama_parallel: parseInt($("cfgOllamaParallel").value, 10) || 1,
-      ollama_tool_mode: $("cfgOllamaToolMode").value,
-      local_only: $("cfgLocalOnly").checked
-    };
-    api("/api/settings", { method: "POST", body: payload }).then(function (res) {
-      if (state.info) state.info.settings = res.settings;
-      if (payload.local_only) $("providerSelect").value = "ollama";
-      $("ollamaCfgStatus").textContent = "saved";
-      updateActiveModel();
-      refreshOllamaPanel();
-      setTimeout(function () { $("ollamaCfgStatus").textContent = ""; }, 2000);
-    }).catch(function (err) {
-      $("ollamaCfgStatus").textContent = "error: " + err.message;
+  function loadModelsDropdown() {
+    var provider = $("providerSelect").value || "auto";
+    api("/api/models?provider=" + encodeURIComponent(provider)).then(function (data) {
+      var dl = $("modelList");
+      dl.innerHTML = "";
+      (data.models || []).forEach(function (name) {
+        var opt = document.createElement("option");
+        opt.value = name;
+        dl.appendChild(opt);
+      });
+    }).catch(function () {});
+    updateActiveModelUI();
+  }
+
+  // ---------- Command Palette (Ctrl/Cmd+K) ----------
+  function openCmdK() {
+    $("cmdkBackdrop").hidden = false;
+    $("cmdkInput").value = "";
+    renderCmdK();
+    $("cmdkInput").focus();
+  }
+
+  function closeCmdK() { $("cmdkBackdrop").hidden = true; }
+
+  function renderCmdK() {
+    var q = $("cmdkInput").value.trim().toLowerCase();
+    var items = [
+      { label: "New Task", hint: "Workspace", run: function () { showView("workspace"); $("taskInput").focus(); } },
+      { label: "View: Agent Pipeline", hint: "2", run: function () { showView("pipeline"); } },
+      { label: "View: Code Studio", hint: "3", run: function () { showView("code"); } },
+      { label: "View: Diff Viewer", hint: "Code", run: function () { openDiffForFile(null); } },
+      { label: "View: AI Model Control Center", hint: "4", run: function () { showView("models"); } },
+      { label: "View: Code Intelligence & Memory", hint: "5", run: function () { showView("intel"); } },
+      { label: "View: Settings", hint: "6", run: function () { showView("settings"); } },
+      { label: "Toggle Left Sidebar", hint: "[", run: function () { $("appShell").classList.toggle("nav-collapsed"); } },
+      { label: "Toggle Right Intelligence Panel", hint: "]", run: function () { $("appShell").classList.toggle("rail-collapsed"); } }
+    ];
+    state.files.slice(0, 60).forEach(function (f) {
+      items.push({ label: "Open " + f.path, hint: "File", run: function () { openFile(f.path); } });
+    });
+    state.cmdkItems = items.filter(function (i) { return !q || i.label.toLowerCase().indexOf(q) !== -1; }).slice(0, 20);
+    state.cmdkIdx = 0;
+    var list = $("cmdkList");
+    list.innerHTML = "";
+    state.cmdkItems.forEach(function (item, idx) {
+      var btn = el("button", "cmdk-item" + (idx === 0 ? " active" : ""));
+      btn.type = "button";
+      btn.appendChild(document.createTextNode(item.label));
+      btn.appendChild(el("span", "hint", item.hint));
+      btn.addEventListener("click", function () { closeCmdK(); item.run(); });
+      list.appendChild(btn);
     });
   }
 
+  // ---------- Boot & Listeners ----------
   function init() {
+    CORE_AGENTS.forEach(function (a) {
+      state.agents[a.key] = { status: "pending", startTs: 0, endTs: 0, ms: 0, tokens: 0, ok: null, reason: "" };
+    });
+
     api("/api/state").then(function (data) {
       state.info = data;
       $("rootName").textContent = data.root;
+      $("rootPath").textContent = data.root_path;
+      $("crumbRoot").textContent = data.root;
       $("termCwd").textContent = data.root_path;
+      $("brandVersion").textContent = "v" + (data.version || "1.2.0");
+      $("footerTools").textContent = (data.tool_count || 0) + " tools";
+      var scope = data.ollama_host_scope || "localhost";
+      var scopeChip = $("endpointScopeChip");
+      if (scopeChip) {
+        scopeChip.textContent = "endpoint: " + scope;
+        scopeChip.className = "chip " + (scope === "public" ? "warn" : "ok");
+      }
       $("maxStepsInput").value = data.settings.max_steps || 25;
       $("maxRepairsInput").value = data.settings.max_repairs !== undefined ? data.settings.max_repairs : 2;
       $("autoApprove").checked = !!data.settings.auto_approve;
-      $("modeSelect").value = data.settings.mode || "solo";
+      setMode(data.settings.mode || "solo");
 
-      var select = $("providerSelect");
-      select.innerHTML = "";
-      var autoOption = el("option", "", "auto");
-      autoOption.value = "auto";
-      select.appendChild(autoOption);
+      var sel = $("providerSelect");
+      sel.innerHTML = "";
+      var autoOpt = el("option", "", "auto");
+      autoOpt.value = "auto";
+      sel.appendChild(autoOpt);
+      var readyList = [];
       ["anthropic", "openai", "gemini", "ollama"].forEach(function (name) {
         var meta = data.providers[name];
         if (!meta) return;
-        var option = el("option", "", name + (meta.ready ? "" : " (no key)"));
-        option.value = name;
-        select.appendChild(option);
+        if (meta.ready) readyList.push(name);
+        var opt = el("option", "", name + (meta.ready ? "" : " (no key)"));
+        opt.value = name;
+        sel.appendChild(opt);
       });
-      select.value = data.settings.provider || "auto";
-      if (select.value !== (data.settings.provider || "auto")) select.value = "auto";
+      sel.value = data.settings.provider || "auto";
       $("modelInput").value = data.settings.model || "";
+      $("emptyProviderMeta").textContent = "Ready: " + (readyList.join(", ") || "none") + " · " + (data.tool_count || 0) + " tools";
       fillOllamaConfig(data.settings);
-      updateActiveModel();
-      loadModels();
-      refreshRuntimeMeta();
+      updateActiveModelUI();
+      loadModelsDropdown();
+      renderRail();
+      renderPipeline();
     }).catch(function (err) {
-      setStat("server error: " + err.message, "err");
+      setStat("offline", "err");
+      toast("Server error: " + err.message, "err");
     });
 
     refreshFiles();
     refreshTasks();
-    if (window.innerWidth > 900) $("input").focus();
 
-    // tabs
-    document.querySelectorAll(".tab").forEach(function (tab) {
-      tab.addEventListener("click", function () { showTab(tab.dataset.tab); });
+    // Responsive hamburger visibility
+    var syncMobile = function () { $("mobileNavBtn").hidden = window.innerWidth > 860; };
+    syncMobile();
+    window.addEventListener("resize", syncMobile);
+
+    // Navigation & shell toggles
+    document.querySelectorAll(".nav-item[data-view]").forEach(function (btn) {
+      btn.addEventListener("click", function () { showView(btn.dataset.view); });
+    });
+    $("newTaskBtn").addEventListener("click", function () { showView("workspace"); $("taskInput").focus(); });
+    $("toggleNavBtn").addEventListener("click", function () { $("appShell").classList.toggle("nav-collapsed"); });
+    $("mobileNavBtn").addEventListener("click", function () { $("appShell").classList.toggle("nav-mobile-open"); });
+    $("toggleRailBtn").addEventListener("click", function () {
+      if (window.innerWidth <= 1180) $("appShell").classList.toggle("rail-mobile-open");
+      else $("appShell").classList.toggle("rail-collapsed");
     });
 
-    // composer
-    $("composer").addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      var text = $("input").value;
-      $("input").value = "";
-      sendMessage(text);
-    });
-    $("input").addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
-        $("composer").requestSubmit();
-      }
-    });
-    $("stopBtn").addEventListener("click", cancelTask);
-
-    // header controls
-    $("providerSelect").addEventListener("change", function () {
-      $("modelInput").value = "";
-      updateActiveModel();
-      loadModels();
-    });
-    $("modelInput").addEventListener("input", updateActiveModel);
-    $("loadModels").addEventListener("click", loadModels);
-    $("autoApprove").addEventListener("change", function () {
-      api("/api/settings", { method: "POST", body: { auto_approve: $("autoApprove").checked } }).catch(function () {});
-    });
-    $("modeSelect").addEventListener("change", function () {
-      api("/api/settings", { method: "POST", body: { mode: $("modeSelect").value } }).catch(function () {});
-    });
-    $("saveSettings").addEventListener("click", function () {
-      var repairs = parseInt($("maxRepairsInput").value, 10);
-      if (isNaN(repairs)) repairs = 2;
-      api("/api/settings", {
-        method: "POST",
-        body: {
-          provider: $("providerSelect").value,
-          model: $("modelInput").value.trim(),
-          mode: $("modeSelect").value,
-          auto_approve: $("autoApprove").checked,
-          max_steps: parseInt($("maxStepsInput").value, 10) || 25,
-          max_repairs: repairs
-        }
-      }).then(function () {
-        $("settingsMsg").textContent = "saved";
-        setTimeout(function () { $("settingsMsg").textContent = ""; }, 2000);
-      }).catch(function (err) {
-        $("settingsMsg").textContent = "error: " + err.message;
+    // Starter prompt cards
+    document.querySelectorAll(".starter-card").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        $("taskInput").value = btn.dataset.prompt || "";
+        $("taskInput").focus();
       });
     });
 
-    // explorer & tasks
-    $("refreshFiles").addEventListener("click", refreshFiles);
-    $("fileFilter").addEventListener("input", renderFiles);
+    // Composer
+    $("composerForm").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var text = $("taskInput").value;
+      $("taskInput").value = "";
+      sendTask(text);
+    });
+    $("clearTaskBtn").addEventListener("click", function () {
+      $("taskInput").value = "";
+      state.attachments = [];
+      renderAttachments();
+      $("taskInput").focus();
+    });
+    $("taskInput").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        $("composerForm").requestSubmit();
+      }
+    });
+    $("stopBtn").addEventListener("click", cancelTask);
+    document.querySelectorAll(".seg-btn[data-mode]").forEach(function (b) {
+      b.addEventListener("click", function () { setMode(b.dataset.mode); });
+    });
+    $("providerSelect").addEventListener("change", function () {
+      $("modelInput").value = "";
+      loadModelsDropdown();
+      renderRail();
+    });
+    $("modelInput").addEventListener("input", updateActiveModelUI);
+    $("loadModelsBtn").addEventListener("click", loadModelsDropdown);
+    $("autoApprove").addEventListener("change", function () {
+      api("/api/settings", { method: "POST", body: { auto_approve: $("autoApprove").checked } }).catch(function () {});
+    });
+    $("attachBtn").addEventListener("click", function () {
+      var pop = $("attachPopover");
+      pop.hidden = !pop.hidden;
+      if (!pop.hidden) { renderAttachList(); $("attachSearch").focus(); }
+    });
+    $("attachSearch").addEventListener("input", renderAttachList);
     $("taskFilter").addEventListener("input", renderTasks);
 
-    // editor
-    $("saveFile").addEventListener("click", saveFile);
-    $("reloadFile").addEventListener("click", reloadFile);
-    $("impactBtn").addEventListener("click", checkImpact);
-    $("editor").addEventListener("input", function () {
-      if (!state.editorDirty) {
-        state.editorDirty = true;
-        $("editorDot").hidden = false;
+    // Code Studio
+    $("refreshFilesBtn").addEventListener("click", refreshFiles);
+    $("fileFilter").addEventListener("input", renderFiles);
+    $("saveFileBtn").addEventListener("click", saveActiveFile);
+    $("reloadFileBtn").addEventListener("click", function () {
+      var tab = getTab(state.activeTabPath);
+      if (!tab) return;
+      api("/api/file?path=" + encodeURIComponent(tab.path)).then(function (d) {
+        tab.content = d.content || ""; tab.savedContent = tab.content; tab.dirty = false;
+        renderTabs(); syncEditorToActiveTab(); toast("Reloaded " + tab.path);
+      });
+    });
+    $("impactBtn").addEventListener("click", function () {
+      if (!state.activeTabPath) return;
+      api("/api/impact?path=" + encodeURIComponent(state.activeTabPath)).then(function (d) {
+        var banner = $("editorBanner");
+        banner.hidden = false;
+        banner.className = "editor-banner";
+        banner.textContent = "Impact: " + ((d.direct || []).join(", ") || "no direct dependents") +
+          (d.tests && d.tests.length ? " | Tests: " + d.tests.join(", ") : "");
+      });
+    });
+    $("compareFileBtn").addEventListener("click", function () { openDiffForFile(state.activeTabPath); });
+    $("openDiffModeBtn").addEventListener("click", function () { openDiffForFile(state.activeTabPath); });
+    $("refreshDiffBtn").addEventListener("click", function () { openDiffForFile(state.activeDiffPath); });
+    $("closeDiffBtn").addEventListener("click", function () { $("diffPane").hidden = true; $("codeEditorPane").style.display = "flex"; });
+    document.querySelectorAll(".seg-btn[data-diffmode]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        state.diffMode = b.dataset.diffmode;
+        document.querySelectorAll(".seg-btn[data-diffmode]").forEach(function (x) { x.classList.toggle("active", x === b); });
+        $("diffUnified").hidden = state.diffMode !== "unified";
+        $("diffSplit").hidden = state.diffMode !== "split";
+      });
+    });
+    // Theme & Autosave (persisted locally)
+    var savedTheme = "obsidian";
+    try { savedTheme = localStorage.getItem("forge.theme") || "obsidian"; } catch (e) {}
+    var applyTheme = function (name) {
+      if (name === "obsidian") document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", name);
+      if ($("themeSelect")) $("themeSelect").value = name;
+      try { localStorage.setItem("forge.theme", name); } catch (e) {}
+    };
+    applyTheme(savedTheme);
+    $("themeSelect").addEventListener("change", function () {
+      applyTheme($("themeSelect").value);
+      toast("Theme: " + $("themeSelect").value);
+    });
+
+    var autosaveTimer = null;
+    try { $("autosaveToggle").checked = localStorage.getItem("forge.autosave") === "1"; } catch (e) {}
+    $("autosaveToggle").addEventListener("change", function () {
+      try { localStorage.setItem("forge.autosave", $("autosaveToggle").checked ? "1" : "0"); } catch (e) {}
+      toast($("autosaveToggle").checked ? "Autosave enabled" : "Autosave disabled");
+    });
+
+    // Find & Replace inside Code Studio
+    var updateFindCount = function () {
+      var q = $("findInput").value;
+      var ed = $("editor");
+      if (!q || !ed.value) { $("findCount").textContent = "0 matches"; return 0; }
+      var count = 0, idx = 0;
+      while ((idx = ed.value.indexOf(q, idx)) !== -1) { count += 1; idx += q.length; }
+      $("findCount").textContent = count + (count === 1 ? " match" : " matches");
+      return count;
+    };
+    var findNext = function () {
+      var q = $("findInput").value;
+      var ed = $("editor");
+      if (!q) return;
+      var start = ed.selectionEnd || 0;
+      var idx = ed.value.indexOf(q, start);
+      if (idx === -1) idx = ed.value.indexOf(q, 0);
+      if (idx !== -1) { ed.focus(); ed.setSelectionRange(idx, idx + q.length); updateCursorPos(); }
+      updateFindCount();
+    };
+    $("findToggleBtn").addEventListener("click", function () {
+      var bar = $("findBar");
+      bar.hidden = !bar.hidden;
+      if (!bar.hidden) { $("findInput").focus(); updateFindCount(); }
+    });
+    $("findCloseBtn").addEventListener("click", function () { $("findBar").hidden = true; });
+    $("findInput").addEventListener("input", updateFindCount);
+    $("findInput").addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); findNext(); } });
+    $("findNextBtn").addEventListener("click", findNext);
+    $("replaceOneBtn").addEventListener("click", function () {
+      var q = $("findInput").value, rep = $("replaceInput").value, ed = $("editor");
+      if (!q) return;
+      if (ed.value.slice(ed.selectionStart, ed.selectionEnd) === q) {
+        ed.setRangeText(rep, ed.selectionStart, ed.selectionEnd, "end");
+        ed.dispatchEvent(new Event("input"));
       }
-      $("editorStatus").textContent = "unsaved changes";
-      $("editorStatus").style.color = "var(--warn)";
-      updateEditorGutter();
+      findNext();
+    });
+    $("replaceAllBtn").addEventListener("click", function () {
+      var q = $("findInput").value, rep = $("replaceInput").value, ed = $("editor");
+      if (!q) return;
+      var count = updateFindCount();
+      if (!count) return;
+      ed.value = ed.value.split(q).join(rep);
+      ed.dispatchEvent(new Event("input"));
+      updateFindCount();
+      toast("Replaced " + count + " occurrence(s)", "ok");
+    });
+
+    $("editor").addEventListener("input", function () {
+      var tab = getTab(state.activeTabPath);
+      if (!tab) return;
+      tab.content = $("editor").value;
+      tab.dirty = tab.content !== tab.savedContent;
+      $("editorStatus").textContent = tab.dirty ? "unsaved" : "saved";
+      $("editorStatus").style.color = tab.dirty ? "var(--warn)" : "var(--text-tertiary)";
+      renderTabs();
+      syncEditorHighlight();
       updateCursorPos();
+      if ($("autosaveToggle").checked && tab.dirty) {
+        if (autosaveTimer) clearTimeout(autosaveTimer);
+        autosaveTimer = setTimeout(function () { saveActiveFile(); }, 1200);
+      }
     });
     $("editor").addEventListener("scroll", function () {
+      $("editorHighlight").scrollTop = $("editor").scrollTop;
+      $("editorHighlight").scrollLeft = $("editor").scrollLeft;
       $("editorGutter").scrollTop = $("editor").scrollTop;
     });
     $("editor").addEventListener("click", updateCursorPos);
@@ -1269,86 +1670,152 @@
     $("editor").addEventListener("keydown", function (ev) {
       if (ev.key === "Tab") {
         ev.preventDefault();
-        var editor = $("editor");
-        var start = editor.selectionStart;
-        var end = editor.selectionEnd;
-        editor.value = editor.value.slice(0, start) + "    " + editor.value.slice(end);
-        editor.selectionStart = editor.selectionEnd = start + 4;
-        editor.dispatchEvent(new Event("input"));
-      }
-    });
-    document.addEventListener("keydown", function (ev) {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
-        if (state.activeTab === "editor") {
-          ev.preventDefault();
-          saveFile();
-        }
+        var ed = $("editor");
+        var s = ed.selectionStart, e = ed.selectionEnd;
+        ed.value = ed.value.slice(0, s) + "    " + ed.value.slice(e);
+        ed.selectionStart = ed.selectionEnd = s + 4;
+        ed.dispatchEvent(new Event("input"));
       }
     });
 
-    // code & memory tab
-    $("searchForm").addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      runCodeSearch($("searchInput").value);
-    });
-    $("refreshIndex").addEventListener("click", refreshIndex);
-    $("refreshMemory").addEventListener("click", refreshMemory);
-    $("memoryForm").addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      var key = $("memKey").value.trim();
-      var val = $("memVal").value.trim();
-      if (!key || !val) return;
-      api("/api/memory", {
-        method: "POST",
-        body: { action: $("memAction").value, key: key, value: val }
-      }).then(function () {
-        $("memKey").value = "";
-        $("memVal").value = "";
-        refreshMemory();
-        refreshRuntimeMeta();
-      }).catch(function () {});
-    });
-
-    // local ai / ollama tab
-    $("ollamaRefreshBtn").addEventListener("click", refreshOllamaPanel);
-    $("pullForm").addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      startPull($("pullModelInput").value);
-    });
-    $("cancelPullBtn").addEventListener("click", function () {
-      if (!pullState.id) return;
-      api("/api/ollama/pull/cancel", { method: "POST", body: { id: pullState.id } }).catch(function () {});
-    });
-    $("closeInfoBtn").addEventListener("click", function () { $("ollamaInfoCard").hidden = true; });
-    $("saveOllamaCfgBtn").addEventListener("click", saveOllamaConfig);
-
-    // terminal with command history
+    // Terminal
     $("termForm").addEventListener("submit", function (ev) {
       ev.preventDefault();
-      var command = $("termInput").value.trim();
-      if (!command) return;
+      var cmd = $("termInput").value.trim();
+      if (!cmd) return;
       $("termInput").value = "";
-      runTerminal(command, false);
+      runTerminal(cmd, false);
     });
     $("termInput").addEventListener("keydown", function (ev) {
-      if (ev.key === "ArrowUp") {
-        if (!state.termHistory.length) return;
+      if (ev.key === "ArrowUp" && state.termHistory.length) {
         ev.preventDefault();
         state.termHistIdx = Math.max(0, state.termHistIdx - 1);
         $("termInput").value = state.termHistory[state.termHistIdx] || "";
-      } else if (ev.key === "ArrowDown") {
-        if (!state.termHistory.length) return;
+      } else if (ev.key === "ArrowDown" && state.termHistory.length) {
         ev.preventDefault();
         state.termHistIdx = Math.min(state.termHistory.length, state.termHistIdx + 1);
         $("termInput").value = state.termHistory[state.termHistIdx] || "";
       }
     });
-    $("termClear").addEventListener("click", function () { $("termOut").textContent = ""; });
+    $("termClearBtn").addEventListener("click", function () { $("termOut").textContent = ""; });
+    $("termToggleBtn").addEventListener("click", function () {
+      var closed = $("terminalDrawer").classList.toggle("collapsed");
+      $("termToggleBtn").textContent = closed ? "Show" : "Hide";
+    });
 
-    window.addEventListener("beforeunload", function (ev) {
-      if (state.editorDirty) {
+    // AI Models Control Center
+    $("quickLocalOnlyToggle").addEventListener("change", function () {
+      var enabled = $("quickLocalOnlyToggle").checked;
+      $("cfgLocalOnly").checked = enabled;
+      api("/api/settings", { method: "POST", body: { local_only: enabled, provider: enabled ? "ollama" : $("providerSelect").value } })
+        .then(function (res) {
+          if (state.info) state.info.settings = res.settings;
+          if (enabled) $("providerSelect").value = "ollama";
+          updateActiveModelUI();
+          renderRail();
+          toast(enabled ? "Local Only mode enabled (cloud blocked)" : "Local Only mode disabled", enabled ? "ok" : "");
+        })
+        .catch(function (err) { toast(err.message, "err"); });
+    });
+    $("ollamaRefreshBtn").addEventListener("click", refreshModelsCenter);
+    $("pullForm").addEventListener("submit", function (ev) { ev.preventDefault(); startPull($("pullModelInput").value); });
+    $("cancelPullBtn").addEventListener("click", function () {
+      if (state.pullJobId) api("/api/ollama/pull/cancel", { method: "POST", body: { id: state.pullJobId } }).catch(function () {});
+    });
+    $("closeInfoBtn").addEventListener("click", function () { $("ollamaInfoCard").hidden = true; });
+    $("saveOllamaCfgBtn").addEventListener("click", function () {
+      var payload = {
+        ollama_host: $("cfgOllamaHost").value.trim(),
+        ollama_temperature: parseFloat($("cfgOllamaTemp").value),
+        ollama_top_p: parseFloat($("cfgOllamaTopP").value),
+        ollama_num_ctx: parseInt($("cfgOllamaCtx").value, 10) || 0,
+        ollama_max_tokens: parseInt($("cfgOllamaMaxTok").value, 10) || 4096,
+        ollama_timeout: parseInt($("cfgOllamaTimeout").value, 10) || 600,
+        ollama_keep_alive: $("cfgOllamaKeepAlive").value.trim() || "5m",
+        ollama_parallel: parseInt($("cfgOllamaParallel").value, 10) || 1,
+        ollama_tool_mode: $("cfgOllamaToolMode").value,
+        local_only: $("cfgLocalOnly").checked
+      };
+      api("/api/settings", { method: "POST", body: payload }).then(function (res) {
+        if (state.info) state.info.settings = res.settings;
+        if (payload.local_only) $("providerSelect").value = "ollama";
+        $("ollamaCfgStatus").textContent = "saved";
+        updateActiveModelUI();
+        renderRail();
+        toast("Local AI configuration saved", "ok");
+        setTimeout(function () { $("ollamaCfgStatus").textContent = ""; }, 2000);
+      }).catch(function (err) { $("ollamaCfgStatus").textContent = err.message; toast(err.message, "err"); });
+    });
+
+    // Intelligence
+    $("refreshIndexBtn").addEventListener("click", refreshIndex);
+    $("refreshMemoryBtn").addEventListener("click", refreshMemory);
+    $("searchForm").addEventListener("submit", function (ev) { ev.preventDefault(); runCodeSearch($("searchInput").value); });
+    $("memoryForm").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var k = $("memKey").value.trim(), v = $("memVal").value.trim();
+      if (!k || !v) return;
+      api("/api/memory", { method: "POST", body: { action: $("memAction").value, key: k, value: v } })
+        .then(function () { $("memKey").value = ""; $("memVal").value = ""; refreshMemory(); toast("Note saved", "ok"); });
+    });
+
+    // Settings
+    $("saveSettingsBtn").addEventListener("click", function () {
+      api("/api/settings", {
+        method: "POST",
+        body: {
+          max_steps: parseInt($("maxStepsInput").value, 10) || 25,
+          max_repairs: parseInt($("maxRepairsInput").value, 10)
+        }
+      }).then(function () {
+        $("settingsMsg").textContent = "saved";
+        toast("Settings saved", "ok");
+        setTimeout(function () { $("settingsMsg").textContent = ""; }, 2000);
+      }).catch(function (err) { $("settingsMsg").textContent = err.message; });
+    });
+
+    // Command palette & global keyboard shortcuts
+    $("cmdkBtn").addEventListener("click", openCmdK);
+    $("cmdkBackdrop").addEventListener("click", function (ev) { if (ev.target === $("cmdkBackdrop")) closeCmdK(); });
+    $("cmdkInput").addEventListener("input", renderCmdK);
+    $("cmdkInput").addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") closeCmdK();
+      else if (ev.key === "Enter" && state.cmdkItems[state.cmdkIdx]) {
         ev.preventDefault();
-        ev.returnValue = "";
+        var item = state.cmdkItems[state.cmdkIdx];
+        closeCmdK();
+        item.run();
+      }
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      var tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
+      var inInput = tag === "input" || tag === "textarea" || tag === "select";
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        if ($("cmdkBackdrop").hidden) openCmdK(); else closeCmdK();
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s" && state.view === "code") {
+        ev.preventDefault();
+        saveActiveFile();
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && state.view === "code") {
+        ev.preventDefault();
+        $("findBar").hidden = false;
+        $("findInput").focus();
+        updateFindCount();
+      } else if (ev.key === "Escape") {
+        closeCmdK();
+        $("attachPopover").hidden = true;
+        $("findBar").hidden = true;
+      } else if (!inInput) {
+        if (ev.key === "1") showView("workspace");
+        else if (ev.key === "2") showView("pipeline");
+        else if (ev.key === "3") showView("code");
+        else if (ev.key === "4") showView("models");
+        else if (ev.key === "5") showView("intel");
+        else if (ev.key === "6") showView("settings");
+        else if (ev.key === "[") $("appShell").classList.toggle("nav-collapsed");
+        else if (ev.key === "]") $("appShell").classList.toggle("rail-collapsed");
+        else if (ev.key.toLowerCase() === "n") { ev.preventDefault(); showView("workspace"); $("taskInput").focus(); }
       }
     });
   }

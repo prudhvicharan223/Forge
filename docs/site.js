@@ -54,7 +54,7 @@
     });
   });
 
-  // Show the newest release tag when GitHub answers. Static 1.1.0 stays as fallback.
+  // Show the newest release tag when GitHub answers. Static 1.2.0 stays as fallback.
   const badges = document.querySelectorAll("[data-latest-version]");
   fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
     headers: { Accept: "application/vnd.github+json" },
