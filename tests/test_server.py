@@ -199,6 +199,41 @@ class ServerTests(unittest.TestCase):
             self.get("/api/task?id=does-not-exist")
         self.assertEqual(caught.exception.code, 400)
 
+    def test_diff_endpoint_and_context_files_attachment(self):
+        # Saving creates a backup, so /api/diff must return real before/after content
+        status, saved = self.post("/api/file", {"path": "greet.py", "content": 'def greet(name):\n    return "Hey, " + name\n'})
+        self.assertEqual(status, 200)
+        self.assertTrue(saved["saved"])
+        listing = self.get("/api/diff")
+        self.assertIn("files", listing)
+        diff = self.get("/api/diff?path=greet.py")
+        self.assertEqual(diff["path"], "greet.py")
+        self.assertEqual(diff["source"], "backup")
+        self.assertIn("Hello, ", diff["before"])
+        self.assertIn("Hey, ", diff["after"])
+        self.assertIn("-    return \"Hello, \" + name", diff["unified"])
+        self.assertIn("+    return \"Hey, \" + name", diff["unified"])
+        # Path traversal must be rejected on /api/diff
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.get("/api/diff?path=../server.py")
+        self.assertEqual(caught.exception.code, 400)
+        # context_files attaches safe workspace file excerpts and ignores escapes
+        self.mock.queue({"text": "Reviewed attached file."})
+        status, started = self.post("/api/chat", {
+            "message": "Review this",
+            "provider": "ollama",
+            "model": "mock",
+            "mode": "solo",
+            "context_files": ["greet.py", "../secret.txt"],
+        })
+        self.assertEqual(status, 200)
+        data, events, _ = self.collect(started["task_id"])
+        self.assertEqual(data["status"], "done")
+        start_ev = [e for e in events if e["kind"] == "task_start"][0]
+        self.assertIn("greet.py", start_ev["task"])
+        self.assertIn("Hey, ", start_ev["task"])
+        self.assertNotIn("secret.txt", start_ev["task"])
+
 
 if __name__ == "__main__":
     unittest.main()

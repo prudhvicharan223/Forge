@@ -9,10 +9,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+import engine
 import hardware
 import ollama_client
 import providers
 import server
+import urllib.error
 from orchestrator import Orchestrator
 
 
@@ -469,9 +471,149 @@ class TestOllamaOrchestratorAndServer(unittest.TestCase):
 
                 gen = post("/api/ollama/generate", {"model": "llama3.2:3b", "prompt": "ping"})
                 self.assertEqual(gen["text"], "Generated: ping")
+
+                loaded = post("/api/ollama/load", {"name": "llama3.2:3b", "keep_alive": "10m"})
+                self.assertTrue(loaded["loaded"])
+                unloaded = post("/api/ollama/unload", {"name": "llama3.2:3b"})
+                self.assertTrue(unloaded["unloaded"])
+
+                # Cloud-provider isolation: /api/models?provider=openai blocked when local_only=True
+                post("/api/settings", {"local_only": True})
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    get("/api/models?provider=openai")
+                self.assertEqual(caught.exception.code, 400)
+                self.assertEqual(get("/api/models?provider=auto")["provider"], "ollama")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_load_unload_capability_cache_oom_guard_and_ctx_scaling(self):
+        with FakeOllama() as fake:
+            res_load = ollama_client.load_model("llama3.2:3b", base_url=fake.base_url, keep_alive="10m", num_ctx=4096)
+            self.assertTrue(res_load["loaded"])
+            gen_reqs = [r[2] for r in fake.requests if r[1] == "/api/generate"]
+            self.assertEqual(gen_reqs[-1]["keep_alive"], "10m")
+            self.assertEqual(gen_reqs[-1]["options"]["num_ctx"], 4096)
+
+            res_unload = ollama_client.unload_model("llama3.2:3b", base_url=fake.base_url)
+            self.assertTrue(res_unload["unloaded"])
+            gen_reqs = [r[2] for r in fake.requests if r[1] == "/api/generate"]
+            self.assertEqual(gen_reqs[-1]["keep_alive"], 0)
+
+            # Capability cache skips repeated 400 roundtrip on second turn
+            ollama_client.clear_capability_cache()
+            fake.reject_native_tools = True
+            fake.chat_handler = lambda body: {"message": {"content": "ok"}, "done": True}
+            tools = [{"name": "read_file", "description": "r", "input_schema": {"type": "object", "properties": {}}}]
+            before = len([r for r in fake.requests if r[1] == "/api/chat"])
+            providers.complete("ollama", model="no-tools:1b", messages=[{"role": "user", "content": "1"}],
+                               tools=tools, base_url=fake.base_url, provider_options={"tool_mode": "auto"})
+            after_first = len([r for r in fake.requests if r[1] == "/api/chat"])
+            self.assertEqual(after_first - before, 2)  # 1st attempt 400 + fallback retry
+            providers.complete("ollama", model="no-tools:1b", messages=[{"role": "user", "content": "2"}],
+                               tools=tools, base_url=fake.base_url, provider_options={"tool_mode": "auto"})
+            after_second = len([r for r in fake.requests if r[1] == "/api/chat"])
+            self.assertEqual(after_second - after_first, 1)  # direct fallback, no wasted 400!
+
+        # OOM & low-disk guard avoids recommending models likely to exhaust memory/storage
+        rec = hardware.recommend_for_hardware({
+            "ram_total_gb": 16.0, "ram_available_gb": 14.0, "disk_free_gb": 4.0,
+            "gpu": {"available": False, "vendor": "none", "name": "", "vram_gb": 0.0, "backend": "CPU"},
+        })
+        self.assertTrue(len(rec["skipped_models"]) >= 1)
+        self.assertIn("disk", rec["execution_guidance"].lower())
+
+        # Engine context-window scaling for local Ollama num_ctx
+        with tempfile.TemporaryDirectory() as tmp:
+            import tools as tk
+            ctx = tk.ToolContext(tmp)
+            loop = engine.AgentLoop(ctx, "ollama", "llama3.2:3b", provider_options={"num_ctx": 4096})
+            self.assertEqual(loop._max_context_chars(), 12288)
+            loop_cloud = engine.AgentLoop(ctx, "openai", "gpt-4o-mini")
+            self.assertEqual(loop_cloud._max_context_chars(), 140000)
+
+    def test_response_validation_rejects_malformed_api_payloads(self):
+        class BadOllamaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b"[1, 2, 3]" if self.path == "/api/version" else b'{"models": "not-a-list"}'
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), BadOllamaHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = "http://127.0.0.1:%d" % port
+            with self.assertRaises(ollama_client.OllamaError):
+                ollama_client.list_tags(base)
+            with self.assertRaises(ollama_client.OllamaError):
+                ollama_client.list_running(base)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_strict_local_only_rejects_public_remote_ollama_endpoints(self):
+        self.assertEqual(ollama_client.classify_host("http://localhost:11434"), "localhost")
+        self.assertEqual(ollama_client.classify_host("http://127.0.0.1:11434"), "localhost")
+        self.assertEqual(ollama_client.classify_host("http://192.168.1.42:11434"), "private_lan")
+        self.assertEqual(ollama_client.classify_host("http://nas.local:11434"), "private_lan")
+        self.assertEqual(ollama_client.classify_host("https://ollama.example.com"), "public")
+
+        with self.assertRaises(providers.ProviderError) as ctx:
+            providers.complete(
+                "ollama", model="llama3.2:3b",
+                messages=[{"role": "user", "content": "secret"}],
+                base_url="https://ollama.example.com",
+                local_only=True,
+            )
+        self.assertIn("public", str(ctx.exception).lower())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            httpd = server.make_server(tmp, host="127.0.0.1", port=0)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = "http://127.0.0.1:%d" % port
+            try:
+                def post(path, payload):
+                    req = urllib.request.Request(
+                        base + path, data=json.dumps(payload).encode("utf-8"),
+                        headers={"content-type": "application/json"}, method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5) as r:
+                            return r.status, json.load(r)
+                    except urllib.error.HTTPError as exc:
+                        return exc.code, json.loads(exc.read())
+
+                code, body = post("/api/settings", {
+                    "local_only": True, "ollama_host": "https://ollama.example.com",
+                })
+                self.assertEqual(code, 400)
+                self.assertIn("public", body["error"].lower())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_intel_gpu_detection_is_honest_about_inference(self):
+        lspci_out = "00:02.0 VGA compatible controller: Intel Corporation Iris Xe Graphics\n"
+        with mock.patch("hardware.shutil.which", side_effect=lambda cmd: "/usr/bin/lspci" if cmd == "lspci" else None), \
+             mock.patch("hardware.platform.system", return_value="Linux"), \
+             mock.patch("hardware._run_cmd", return_value=lspci_out):
+            gpu = hardware._detect_gpu()
+            self.assertTrue(gpu["available"])
+            self.assertEqual(gpu["vendor"], "intel")
+            self.assertFalse(gpu["gpu_confirmed_for_inference"])
+            rec = hardware.recommend_for_hardware({"ram_total_gb": 16.0, "ram_available_gb": 12.0, "gpu": gpu})
+            self.assertIn("does not guarantee", rec["execution_guidance"].lower())
+            self.assertIn("tier_guide", rec)
 
 
 if __name__ == "__main__":

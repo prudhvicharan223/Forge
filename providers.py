@@ -596,7 +596,8 @@ def _ollama_complete(api_key, base, model, messages, tools, system, max_tokens, 
 
     options = dict(options or {})
     tool_mode = str(options.get("tool_mode") or "auto").lower()
-    use_fallback = bool(tools) and tool_mode == "fallback"
+    cached_cap = ollama_client.cached_supports_tools(model, base, check_cached_only=True) if tool_mode == "auto" else None
+    use_fallback = bool(tools) and (tool_mode == "fallback" or (tool_mode == "auto" and cached_cap is False))
     keep_alive = options.get("keep_alive")
     allowed_names = [t["name"] for t in (tools or [])]
 
@@ -698,6 +699,7 @@ def _ollama_complete(api_key, base, model, messages, tools, system, max_tokens, 
         if tools and not use_fallback and tool_mode == "auto" and (
             "does not support tools" in msg_low or "tool calling is not supported" in msg_low
         ):
+            ollama_client.set_cached_supports_tools(model, False, base_url=base)
             try:
                 return run_once(True)
             except ProviderError as retry_exc:
@@ -721,6 +723,13 @@ def complete(provider, model=None, messages=None, tools=None, system="", api_key
     messages = messages or []
     tools = tools or []
     base = base_url_for(provider, base_url)
+    if local_only and provider == "ollama":
+        import ollama_client
+        if ollama_client.classify_host(base) == "public":
+            raise ProviderError(
+                "Local-only privacy mode rejected public remote Ollama endpoint %s. "
+                "Use localhost or a private LAN address, or disable Local-only mode." % base
+            )
     key = api_key if api_key is not None else api_key_for(provider)
     if provider != "ollama" and not key:
         env = PROVIDERS[provider]["env_key"]

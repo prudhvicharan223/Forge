@@ -3,253 +3,605 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Forge — AI Coding Workspace</title>
-  <link rel="icon" href="data:,">
+  <title>Forge — AI Software Engineering Workspace</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23101318'/%3E%3Cpath d='M6 7h12l-2 3.2H9.5v2.4h5L13 15.6H9.5V19H6V7z' fill='%23e5954f'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="logo">F</span>
-    <div><strong>Forge</strong><small id="rootName">workspace</small></div>
-  </div>
-  <div class="controls">
-    <label>Mode
-      <select id="modeSelect">
-        <option value="solo">Solo</option>
-        <option value="team">Team</option>
-      </select>
-    </label>
-    <label>Provider
-      <select id="providerSelect"></select>
-    </label>
-    <label class="model-label">Model
-      <input id="modelInput" list="modelList" placeholder="default" autocomplete="off">
-      <datalist id="modelList"></datalist>
-    </label>
-    <button id="loadModels" class="ghost icon" title="Load model list" type="button">&#8635;</button>
-    <label class="check" title="Allow shell and file actions without asking. Destructive commands still ask.">
-      <input type="checkbox" id="autoApprove"> Auto-approve
-    </label>
-  </div>
-  <div class="topbar-right">
-    <span class="exec-badge" id="execBadge" title="Execution mode (local vs cloud)">—</span>
-    <button id="stopBtn" class="danger small" type="button" hidden>Stop</button>
-    <div class="statpill" id="statPill">ready</div>
-  </div>
-</header>
+<div class="app-shell" id="appShell">
 
-<main class="layout">
-  <aside class="sidebar">
-    <section class="panel">
-      <div class="panel-head"><h2>Explorer</h2><button id="refreshFiles" class="ghost small" title="Refresh files" type="button">&#8635;</button></div>
-      <input id="fileFilter" class="search" placeholder="Filter files..." autocomplete="off">
-      <div id="fileList" class="file-list"></div>
-    </section>
-    <section class="panel">
-      <div class="panel-head"><h2>Recent tasks</h2></div>
-      <input id="taskFilter" class="search" placeholder="Filter tasks..." autocomplete="off">
+  <!-- ==================== LEFT NAVIGATION RAIL ==================== -->
+  <aside class="sidebar-nav" aria-label="Workspace navigation">
+    <div class="brand-row">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M5 6.5h14l-2.3 3.4H9.4v2.6h5.8l-1.9 3H9.4V19H5V6.5z" fill="#e5954f"/>
+          <path d="M15.8 15.5H19V19h-3.2v-3.5z" fill="#eceef1" opacity="0.85"/>
+        </svg>
+      </div>
+      <div class="brand-meta">
+        <strong>Forge</strong>
+        <span class="brand-ver" id="brandVersion">v1.1.0</span>
+      </div>
+    </div>
+
+    <div class="nav-new-wrap">
+      <button type="button" class="new-task-btn" id="newTaskBtn" title="Start a new task (N)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span class="nav-label">New Task</span>
+        <span class="kbd">N</span>
+      </button>
+    </div>
+
+    <nav class="nav-list">
+      <button type="button" class="nav-item active" data-view="workspace" title="Workspace (1)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h16"/><circle cx="19" cy="12" r="2"/></svg>
+        <span class="nav-label">Workspace</span>
+      </button>
+      <button type="button" class="nav-item" data-view="pipeline" title="Agent Pipeline (2)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6.5" r="2.5"/><circle cx="18" cy="17.5" r="2.5"/><path d="M8.5 11l7-3.4M8.5 13l7 3.4"/></svg>
+        <span class="nav-label">Agent Pipeline</span>
+        <span class="nav-badge" id="navAgentBadge">10</span>
+      </button>
+      <button type="button" class="nav-item" data-view="code" title="Code Studio (3)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/></svg>
+        <span class="nav-label">Code Studio</span>
+        <span class="nav-badge" id="navDiffBadge" hidden>0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="models" title="AI Models (4)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9zM9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>
+        <span class="nav-label">AI Models</span>
+        <span class="nav-badge" id="navModelBadge">—</span>
+      </button>
+      <button type="button" class="nav-item" data-view="intel" title="Code Intelligence &amp; Memory (5)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.2-4.2"/></svg>
+        <span class="nav-label">Intelligence</span>
+      </button>
+      <button type="button" class="nav-item" data-view="settings" title="Settings (6)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="nav-label">Settings</span>
+      </button>
+    </nav>
+
+    <div class="nav-divider"></div>
+
+    <div class="nav-section">
+      <div class="nav-section-head"><span>Project</span></div>
+      <div class="project-card" id="projectCard" title="Active workspace directory served by Forge">
+        <span class="project-dot"></span>
+        <div class="project-info">
+          <div class="project-name" id="rootName">workspace</div>
+          <div class="project-path" id="rootPath">.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="nav-section grow">
+      <div class="nav-section-head"><span>Recent Tasks</span><span id="taskCountLabel" class="tnum">0</span></div>
+      <input type="search" id="taskFilter" class="nav-search" placeholder="Filter tasks…" autocomplete="off">
       <div id="taskList" class="task-list"></div>
-    </section>
-    <section class="panel">
-      <div class="panel-head"><h2>Settings</h2></div>
-      <div class="setting-row">
-        <label for="maxStepsInput">Max steps</label>
-        <input id="maxStepsInput" type="number" min="1" max="60" value="25">
-      </div>
-      <div class="setting-row">
-        <label for="maxRepairsInput">Max repairs</label>
-        <input id="maxRepairsInput" type="number" min="0" max="5" value="2">
-      </div>
-      <div class="setting-row">
-        <button id="saveSettings" class="primary small" type="button">Save settings</button>
-        <span id="settingsMsg" class="muted"></span>
-      </div>
-      <div id="runtimeMeta" class="hint mono"></div>
-      <p class="hint">API keys live only in server environment variables or the <code>.env</code> file. They are never sent to this page.</p>
-    </section>
+    </div>
+
+    <div class="nav-footer">
+      <span class="nav-footer-text mono" id="footerTools">— tools</span>
+      <button type="button" class="icon-btn" id="toggleNavBtn" title="Toggle sidebar ([)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+    </div>
   </aside>
 
-  <section class="workspace">
-    <div class="tabs">
-      <button class="tab active" data-tab="chat" type="button">Chat</button>
-      <button class="tab" data-tab="editor" type="button">Editor <span id="editorDot" class="dot" hidden></span></button>
-      <button class="tab" data-tab="intel" type="button">Code &amp; Memory</button>
-      <button class="tab" data-tab="ollama" type="button">Local AI</button>
-      <span class="spacer"></span>
-      <span id="activeModel" class="muted"></span>
-    </div>
+  <!-- ==================== MAIN COLUMN ==================== -->
+  <div class="main-col">
+    <header class="topbar">
+      <button type="button" class="icon-btn" id="mobileNavBtn" title="Open menu" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="crumb">
+        <span class="crumb-root" id="crumbRoot">Forge</span>
+        <span class="crumb-sep">/</span>
+        <span class="crumb-view" id="crumbView">Workspace</span>
+      </div>
+      <div class="topbar-right">
+        <button type="button" class="cmdk-trigger" id="cmdkBtn" title="Command Palette (Ctrl/Cmd+K)">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <span>Commands</span>
+          <span class="kbd">⌘K</span>
+        </button>
+        <span class="exec-badge" id="execBadge" title="Execution location">—</span>
+        <button type="button" class="danger small" id="stopBtn" hidden>Stop</button>
+        <div class="statpill tnum" id="statPill">ready</div>
+        <button type="button" class="icon-btn" id="toggleRailBtn" title="Toggle intelligence panel (])">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+        </button>
+      </div>
+    </header>
 
-    <div id="chatView" class="view">
-      <div id="progress" class="progress" hidden>
-        <div class="progress-top">
-          <div id="phases" class="chips"></div>
-          <span class="spacer"></span>
-          <span id="liveStats" class="live-stats mono"></span>
+    <main class="stage">
+
+      <!-- ============ VIEW 1: WORKSPACE ============ -->
+      <section class="view" id="view-workspace">
+        <div class="pipeline-strip" id="pipelineStrip" hidden></div>
+
+        <div class="feed" id="feedScroll">
+          <div class="feed-inner" id="feed">
+            <div class="empty-state" id="emptyState">
+              <div class="empty-head">
+                <div class="brand-mark" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <path d="M5 6.5h14l-2.3 3.4H9.4v2.6h5.8l-1.9 3H9.4V19H5V6.5z" fill="#e5954f"/>
+                    <path d="M15.8 15.5H19V19h-3.2v-3.5z" fill="#eceef1" opacity="0.85"/>
+                  </svg>
+                </div>
+                <div>
+                  <h1>Forge Engineering Workspace</h1>
+                  <p>Autonomous multi-agent coding workstation. Inspect architecture, implement changes, verify with tests, and review diffs — locally via Ollama or with cloud APIs.</p>
+                </div>
+              </div>
+              <div class="starter-grid">
+                <button type="button" class="starter-card" data-prompt="Inspect the repository architecture, identify the core modules, and list the top 3 maintainability or reliability improvements.">
+                  <strong>Map &amp; Audit Architecture</strong>
+                  <span>Inspect modules, dependencies, and risk hotspots</span>
+                </button>
+                <button type="button" class="starter-card" data-prompt="Run the existing test suite, diagnose any failing or flaky behavior, and propose minimal verified fixes.">
+                  <strong>Run &amp; Diagnose Tests</strong>
+                  <span>Execute test suite and trace root causes</span>
+                </button>
+                <button type="button" class="starter-card" data-prompt="Review the codebase for security risks, unvalidated inputs, secret leaks, or unsafe shell/file handling.">
+                  <strong>Security &amp; Safety Audit</strong>
+                  <span>Scan permissions, paths, network, and injection risks</span>
+                </button>
+                <button type="button" class="starter-card" data-prompt="Find uncovered critical logic and add focused unit tests without modifying existing behavior.">
+                  <strong>Expand Test Coverage</strong>
+                  <span>Write targeted regression tests and verify pass</span>
+                </button>
+              </div>
+              <div class="empty-meta">
+                <span id="emptyProviderMeta" class="mono">checking providers…</span>
+                <span class="spacer"></span>
+                <span>Press <span class="kbd">⌘K</span> for quick commands</span>
+              </div>
+            </div>
+          </div>
         </div>
-        <div id="agents" class="chips"></div>
-        <details id="commPanel" class="comm-panel" hidden>
-          <summary>Agent messages (<span id="commCount">0</span>)<span id="conflictBadge" class="badge failed" hidden></span></summary>
-          <div id="commList" class="comm-list"></div>
-        </details>
+
+        <div class="composer-shell">
+          <form class="composer-box" id="composerForm">
+            <div class="attach-popover" id="attachPopover" hidden>
+              <input type="text" id="attachSearch" placeholder="Attach workspace file…" autocomplete="off">
+              <div class="attach-list" id="attachList"></div>
+            </div>
+            <div class="composer-attachments" id="composerAttachments" hidden></div>
+            <textarea class="composer-input" id="taskInput" rows="2" placeholder="Describe an engineering task… (Ctrl/Cmd+Enter to run, @ to attach context)"></textarea>
+            <div class="composer-bar">
+              <button type="button" class="icon-btn" id="attachBtn" title="Attach workspace file as context">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              </button>
+              <div class="seg-toggle" role="group" aria-label="Execution mode">
+                <button type="button" class="seg-btn active" data-mode="solo">Solo</button>
+                <button type="button" class="seg-btn" data-mode="team">Team</button>
+              </div>
+              <select class="ctl-select" id="providerSelect" title="Model provider"></select>
+              <input class="ctl-input model-w" id="modelInput" list="modelList" placeholder="default model" autocomplete="off" title="Model name">
+              <datalist id="modelList"></datalist>
+              <button type="button" class="icon-btn" id="loadModelsBtn" title="Refresh models">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
+              </button>
+              <label class="approve-chip" title="Allow safe commands/writes without prompting. Destructive operations still ask.">
+                <input type="checkbox" id="autoApprove"> Auto-approve
+              </label>
+              <span class="spacer"></span>
+              <span class="shortcut-hint">⇧⏎ newline · ⏎ send</span>
+              <button type="button" class="ghost small" id="clearTaskBtn" title="Clear composer &amp; attachments">Clear</button>
+              <button type="submit" class="primary small" id="sendBtn">Run Task</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- ============ VIEW 2: AGENT PIPELINE ============ -->
+      <section class="view" id="view-pipeline" hidden>
+        <div class="panel-scroll">
+          <div class="page-head">
+            <div>
+              <h1>Live Agent Pipeline</h1>
+              <p>Real-time execution state directly from Forge’s orchestrator event stream. Nothing is simulated.</p>
+            </div>
+            <div class="row-actions">
+              <span class="chip" id="pipelinePhaseChip">phase: idle</span>
+              <span class="chip" id="pipelineModeChip">mode: solo</span>
+            </div>
+          </div>
+
+          <div class="pipeline-grid" id="pipelineGrid"></div>
+
+          <div class="grid-2">
+            <div class="surface-card">
+              <div class="card-head">
+                <h2>Agent Communication Bus</h2>
+                <span class="chip" id="commCountChip">0 messages</span>
+              </div>
+              <div class="comm-feed" id="commFeed">
+                <div class="faint mono">No messages emitted in the current task yet.</div>
+              </div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head">
+                <h2>Conflicts &amp; Recovery Events</h2>
+                <span class="chip" id="conflictCountChip">0 conflicts</span>
+              </div>
+              <div class="comm-feed" id="conflictFeed">
+                <div class="faint mono">No conflicts or repair cycles recorded.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW 3: CODE STUDIO ============ -->
+      <section class="view" id="view-code" hidden>
+        <div class="studio-layout">
+          <aside class="explorer-pane">
+            <div class="pane-head">
+              <span>Explorer</span>
+              <div class="row-actions">
+                <button type="button" class="icon-btn" id="openDiffModeBtn" title="View Git / Backup Diffs" style="width:22px;height:22px;">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v18M5 8h4M7 6v4M15 16h4"/></svg>
+                </button>
+                <button type="button" class="icon-btn" id="refreshFilesBtn" title="Refresh files" style="width:22px;height:22px;">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
+                </button>
+              </div>
+            </div>
+            <div style="padding:6px;">
+              <input type="search" id="fileFilter" class="nav-search" placeholder="Filter files…" autocomplete="off" style="margin:0;">
+            </div>
+            <div class="file-list" id="fileList"></div>
+          </aside>
+
+          <div class="studio-main">
+            <div class="editor-tabs" id="editorTabs"></div>
+
+            <!-- Editor Pane -->
+            <div id="codeEditorPane" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+              <div class="editor-toolbar">
+                <span class="mono" id="editorPath" style="font-size:11.5px;color:var(--text-secondary);">No file open</span>
+                <span class="spacer"></span>
+                <span class="mono faint tnum" id="editorCursor" style="font-size:11px;">Ln 1, Col 1</span>
+                <span class="mono" id="editorStatus" style="font-size:11px;"></span>
+                <label class="approve-chip" style="height:24px;padding:0 7px;" title="Auto-save edits after 1.2s pause">
+                  <input type="checkbox" id="autosaveToggle"> Autosave
+                </label>
+                <button type="button" class="ghost small" id="findToggleBtn" title="Find &amp; Replace (Ctrl/Cmd+F)">Find</button>
+                <button type="button" class="ghost small" id="impactBtn" title="Analyze dependents and tests">Impact</button>
+                <button type="button" class="ghost small" id="compareFileBtn" title="Compare before/after diff">Diff</button>
+                <button type="button" class="ghost small" id="reloadFileBtn">Reload</button>
+                <button type="button" class="primary small" id="saveFileBtn">Save</button>
+              </div>
+              <div class="find-bar" id="findBar" hidden>
+                <input type="text" id="findInput" placeholder="Find in file…" autocomplete="off">
+                <input type="text" id="replaceInput" placeholder="Replace with…" autocomplete="off">
+                <span class="mono faint tnum" id="findCount" style="font-size:11px;">0 matches</span>
+                <button type="button" class="ghost small" id="findNextBtn">Next</button>
+                <button type="button" class="ghost small" id="replaceOneBtn">Replace</button>
+                <button type="button" class="ghost small" id="replaceAllBtn">Replace All</button>
+                <button type="button" class="ghost small" id="findCloseBtn">Close</button>
+              </div>
+              <div class="editor-stage">
+                <pre class="editor-gutter" id="editorGutter" aria-hidden="true">1</pre>
+                <div class="editor-overlay-wrap">
+                  <pre class="editor-highlight" id="editorHighlight" aria-hidden="true"></pre>
+                  <textarea class="editor-input" id="editor" spellcheck="false" disabled placeholder="Open a file from the Explorer or press Ctrl/Cmd+K."></textarea>
+                </div>
+              </div>
+              <div class="editor-banner" id="editorBanner" hidden></div>
+            </div>
+
+            <!-- Diff Viewer Pane -->
+            <div class="diff-view" id="diffPane" hidden>
+              <div class="editor-toolbar">
+                <span class="mono" style="font-size:11.5px;color:var(--text-primary);">Diff Viewer</span>
+                <span class="chip" id="diffSourceChip">—</span>
+                <span class="spacer"></span>
+                <div class="seg-toggle">
+                  <button type="button" class="seg-btn active" data-diffmode="unified">Unified</button>
+                  <button type="button" class="seg-btn" data-diffmode="split">Side-by-Side</button>
+                </div>
+                <button type="button" class="ghost small" id="refreshDiffBtn">Refresh</button>
+                <button type="button" class="ghost small" id="closeDiffBtn">Editor</button>
+              </div>
+              <div class="diff-file-strip" id="diffFileStrip"></div>
+              <div class="diff-body" id="diffUnified"></div>
+              <div class="diff-split" id="diffSplit" hidden>
+                <div class="diff-col"><div class="diff-col-head">Before</div><div id="diffBefore"></div></div>
+                <div class="diff-col"><div class="diff-col-head">After</div><div id="diffAfter"></div></div>
+              </div>
+            </div>
+
+            <!-- Terminal Drawer -->
+            <div class="terminal" id="terminalDrawer">
+              <div class="term-head">
+                <h3>Terminal</h3>
+                <span class="mono faint" id="termCwd" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+                <span class="spacer"></span>
+                <button type="button" class="ghost small" id="termClearBtn">Clear</button>
+                <button type="button" class="ghost small" id="termToggleBtn">Hide</button>
+              </div>
+              <pre class="term-out" id="termOut"></pre>
+              <form class="term-form" id="termForm">
+                <span class="term-prompt">$</span>
+                <input id="termInput" autocomplete="off" spellcheck="false" placeholder="Run a shell command (Up/Down for history)">
+                <button type="submit" class="ghost small">Run</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW 4: AI MODELS CONTROL CENTER ============ -->
+      <section class="view" id="view-models" hidden>
+        <div class="panel-scroll">
+          <div class="page-head">
+            <div>
+              <h1>AI Model Control Center</h1>
+              <p>Manage local Ollama models, inspect hardware capacity, and switch cleanly between local and cloud execution.</p>
+            </div>
+            <div class="row-actions">
+              <label class="approve-chip" style="height:28px;padding:0 10px;" title="Use only Ollama; block all cloud providers">
+                <input type="checkbox" id="quickLocalOnlyToggle"> Local Only
+              </label>
+              <button type="button" class="ghost small" id="ollamaRefreshBtn">Refresh Status</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Execution Mode</div>
+              <div class="kpi-value" id="kpiExecMode">—</div>
+              <div class="kpi-sub" id="kpiPrivacySub">checking…</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Active Model</div>
+              <div class="kpi-value mono" id="kpiActiveModel" style="font-size:13.5px;">—</div>
+              <div class="kpi-sub" id="kpiActiveProvider">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Session Tokens</div>
+              <div class="kpi-value tnum" id="kpiTokens">0</div>
+              <div class="kpi-sub" id="kpiSpeed">speed: —</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Ollama Server</div>
+              <div class="kpi-value" id="kpiOllamaState">—</div>
+              <div class="kpi-sub" id="kpiOllamaMeta">localhost:11434</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="surface-card">
+              <div class="card-head"><h2>Cloud Providers</h2><span class="chip">API keys server-side only</span></div>
+              <div class="list-stack" id="cloudProvidersList"></div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head"><h2>Hardware &amp; Recommendations</h2></div>
+              <div class="list-stack" id="hardwareBody"><div class="skeleton"></div><div class="skeleton" style="width:72%;"></div></div>
+            </div>
+
+            <div class="surface-card span-2">
+              <div class="card-head">
+                <h2>Local Ollama Models</h2>
+                <span class="mono faint" id="ollamaModelsMeta" style="font-size:11px;"></span>
+              </div>
+              <form class="inline-form" id="pullForm">
+                <input class="field-input field-grow mono" id="pullModelInput" placeholder="Pull model (e.g. qwen2.5-coder:7b, llama3.2:3b)" autocomplete="off">
+                <button type="submit" class="primary small" id="pullModelBtn">Download</button>
+                <button type="button" class="danger small" id="cancelPullBtn" hidden>Cancel</button>
+              </form>
+              <div id="pullProgress" hidden style="display:flex;flex-direction:column;gap:4px;">
+                <div class="meter"><div class="meter-fill" id="pullFill"></div></div>
+                <div class="mono faint" id="pullLabel" style="font-size:11px;">Starting…</div>
+              </div>
+              <div class="list-stack" id="ollamaModelsList">
+                <div class="faint mono">Click Refresh Status to inspect installed models.</div>
+              </div>
+            </div>
+
+            <div class="surface-card span-2" id="ollamaInfoCard" hidden>
+              <div class="card-head">
+                <h2 id="ollamaInfoTitle">Model Info</h2>
+                <button type="button" class="ghost small" id="closeInfoBtn">Close</button>
+              </div>
+              <pre class="info-pre" id="ollamaInfoBody"></pre>
+            </div>
+
+            <div class="surface-card span-2">
+              <div class="card-head"><h2>Local Runtime Configuration</h2></div>
+              <div class="form-grid">
+                <label class="form-field">Ollama URL <input class="field-input mono" id="cfgOllamaHost" placeholder="http://localhost:11434"></label>
+                <label class="form-field">Temperature <input class="field-input mono" id="cfgOllamaTemp" type="number" step="0.05" min="0" max="2"></label>
+                <label class="form-field">Top P <input class="field-input mono" id="cfgOllamaTopP" type="number" step="0.05" min="0.05" max="1"></label>
+                <label class="form-field">Context Window (num_ctx) <input class="field-input mono" id="cfgOllamaCtx" type="number" step="512" min="0" max="131072"></label>
+                <label class="form-field">Max Output Tokens <input class="field-input mono" id="cfgOllamaMaxTok" type="number" step="256" min="128" max="32768"></label>
+                <label class="form-field">Timeout (sec) <input class="field-input mono" id="cfgOllamaTimeout" type="number" min="30" max="3600"></label>
+                <label class="form-field">Keep Alive <input class="field-input mono" id="cfgOllamaKeepAlive" placeholder="5m"></label>
+                <label class="form-field">Parallel Requests <input class="field-input mono" id="cfgOllamaParallel" type="number" min="1" max="8"></label>
+                <label class="form-field">Tool Calling Mode
+                  <select class="field-select" id="cfgOllamaToolMode">
+                    <option value="auto">Auto (fallback if unsupported)</option>
+                    <option value="native">Native only</option>
+                    <option value="fallback">Structured JSON fallback</option>
+                  </select>
+                </label>
+              </div>
+              <div class="inline-form" style="margin-top:4px;">
+                <label class="approve-chip" style="height:30px;padding:0 10px;">
+                  <input type="checkbox" id="cfgLocalOnly"> Local-only privacy mode (never contact cloud APIs)
+                </label>
+                <button type="button" class="primary small" id="saveOllamaCfgBtn">Save Local Config</button>
+                <span class="mono faint" id="ollamaCfgStatus" style="font-size:11px;"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW 5: INTELLIGENCE (CODE & MEMORY) ============ -->
+      <section class="view" id="view-intel" hidden>
+        <div class="panel-scroll">
+          <div class="page-head">
+            <div>
+              <h1>Code Intelligence &amp; Memory</h1>
+              <p>BM25 semantic code search, dependency architecture analysis, and persistent project notes.</p>
+            </div>
+            <button type="button" class="ghost small" id="refreshIndexBtn">Reindex</button>
+          </div>
+          <div class="grid-2">
+            <div class="surface-card">
+              <div class="card-head"><h2>Semantic Code Search</h2></div>
+              <form class="inline-form" id="searchForm">
+                <input class="field-input field-grow" id="searchInput" placeholder="Search symbols, concepts, or code…" autocomplete="off">
+                <button type="submit" class="primary small">Search</button>
+              </form>
+              <div class="list-stack" id="searchResults"></div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head"><h2>Architecture &amp; Dependencies</h2></div>
+              <div class="list-stack" id="archSummary"></div>
+            </div>
+            <div class="surface-card span-2">
+              <div class="card-head">
+                <h2>Project Memory</h2>
+                <button type="button" class="ghost small" id="refreshMemoryBtn">Refresh</button>
+              </div>
+              <form class="inline-form" id="memoryForm">
+                <select class="field-select" id="memAction">
+                  <option value="save">Note</option>
+                  <option value="arch">Architecture</option>
+                </select>
+                <input class="field-input" id="memKey" placeholder="Key (e.g. conventions)" autocomplete="off">
+                <input class="field-input field-grow" id="memVal" placeholder="Value…" autocomplete="off">
+                <button type="submit" class="primary small">Save</button>
+              </form>
+              <div class="list-stack" id="memoryList"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ VIEW 6: SETTINGS ============ -->
+      <section class="view" id="view-settings" hidden>
+        <div class="panel-scroll">
+          <div class="page-head">
+            <div>
+              <h1>Workspace Settings</h1>
+              <p>Execution limits, safety preferences, runtime diagnostics, and keyboard shortcuts.</p>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="surface-card">
+              <div class="card-head"><h2>Agent Execution &amp; Appearance</h2></div>
+              <div class="form-grid">
+                <label class="form-field">Max Steps per Agent <input class="field-input mono" id="maxStepsInput" type="number" min="1" max="60" value="25"></label>
+                <label class="form-field">Max Repair Loops <input class="field-input mono" id="maxRepairsInput" type="number" min="0" max="5" value="2"></label>
+                <label class="form-field">Workspace Theme
+                  <select class="field-select" id="themeSelect">
+                    <option value="obsidian">Obsidian (Default)</option>
+                    <option value="graphite">Graphite</option>
+                    <option value="midnight">Midnight Slate</option>
+                  </select>
+                </label>
+              </div>
+              <div class="inline-form">
+                <span class="chip" id="endpointScopeChip">endpoint: —</span>
+                <button type="button" class="primary small" id="saveSettingsBtn">Save Settings</button>
+                <span class="mono faint" id="settingsMsg" style="font-size:11px;"></span>
+              </div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head"><h2>Runtime Diagnostics</h2></div>
+              <div class="info-pre" id="runtimeMeta">Loading…</div>
+            </div>
+            <div class="surface-card span-2">
+              <div class="card-head"><h2>Keyboard Shortcuts</h2></div>
+              <div class="form-grid">
+                <div class="item-row"><span class="kbd">⌘K</span> Command Palette</div>
+                <div class="item-row"><span class="kbd">1–6</span> Switch primary view</div>
+                <div class="item-row"><span class="kbd">[</span> / <span class="kbd">]</span> Toggle sidebars</div>
+                <div class="item-row"><span class="kbd">⌘S</span> Save active editor file</div>
+                <div class="item-row"><span class="kbd">⏎</span> / <span class="kbd">⇧⏎</span> Send / newline</div>
+                <div class="item-row"><span class="kbd">N</span> Focus new task composer</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- ==================== RIGHT INTELLIGENCE PANEL ==================== -->
+  <aside class="intel-rail" aria-label="Execution intelligence">
+    <div class="rail-head">
+      <span>Intelligence</span>
+      <span class="status-dot" id="railStatusDot"></span>
+    </div>
+    <div class="rail-body">
+      <div class="rail-group">
+        <div class="rail-title">Runtime</div>
+        <div class="rail-kv"><span>Provider</span><span id="railProvider">—</span></div>
+        <div class="rail-kv"><span>Model</span><span id="railModel">—</span></div>
+        <div class="rail-kv"><span>Execution</span><span id="railExec">—</span></div>
+        <div class="rail-kv"><span>Phase</span><span id="railPhase">idle</span></div>
       </div>
-      <div id="feed" class="feed">
-        <div class="empty-state" id="emptyState">
-          <h3>Autonomous coding workspace</h3>
-          <p>Describe a task below. Forge inspects the project, plans, edits files, runs checks, and performs root-cause self-repair.</p>
-          <p class="muted">Use <b>Team</b> mode for specialized multi-agent coordination: Architect, Senior Developer, Database, Backend, Frontend, Debugger, Tester, Reviewer, Security, and Optimizer.</p>
+
+      <div class="rail-divider"></div>
+
+      <div class="rail-group">
+        <div class="rail-title">Tokens &amp; Context</div>
+        <div class="rail-kv"><span>Total Tokens</span><span class="tnum" id="railTotalTok">0</span></div>
+        <div class="rail-kv"><span>In / Out</span><span class="tnum" id="railInOutTok">0 / 0</span></div>
+        <div class="rail-kv"><span>Context Est.</span><span class="tnum" id="railCtxLabel">—</span></div>
+        <div class="meter"><div class="meter-fill" id="railCtxBar"></div></div>
+        <div class="rail-kv"><span>Throughput</span><span class="tnum" id="railSpeed">—</span></div>
+        <div class="rail-kv"><span>Elapsed</span><span class="tnum" id="railElapsed">0.0s</span></div>
+      </div>
+
+      <div class="rail-divider"></div>
+
+      <div class="rail-group">
+        <div class="rail-title">Agents</div>
+        <div id="railAgents" style="display:flex;flex-direction:column;gap:5px;"></div>
+      </div>
+
+      <div class="rail-divider"></div>
+
+      <div class="rail-group">
+        <div class="rail-title">Running Operation</div>
+        <div class="mono faint" id="railRunningOp" style="font-size:11px;word-break:break-word;">Idle</div>
+      </div>
+
+      <div class="rail-divider"></div>
+
+      <div class="rail-group">
+        <div class="rail-title">Modified Files</div>
+        <div id="railFiles" style="display:flex;flex-direction:column;gap:3px;">
+          <span class="mono faint" style="font-size:11px;">None yet</span>
         </div>
       </div>
-      <form id="composer" class="composer">
-        <textarea id="input" rows="2" placeholder="Describe a task... (Enter to send, Shift+Enter for a new line)"></textarea>
-        <button id="sendBtn" class="primary" type="submit">Send</button>
-      </form>
     </div>
+  </aside>
+</div>
 
-    <div id="editorView" class="view" hidden>
-      <div class="editor-bar">
-        <span id="editorPath" class="mono">No file open</span>
-        <span class="spacer"></span>
-        <span id="editorCursor" class="muted mono">Ln 1, Col 1</span>
-        <span id="editorStatus" class="muted"></span>
-        <button id="impactBtn" class="ghost small" type="button" title="Analyze dependents and tests">Impact</button>
-        <button id="reloadFile" class="ghost small" type="button">Reload</button>
-        <button id="saveFile" class="primary small" type="button">Save</button>
-      </div>
-      <div class="editor-wrap">
-        <pre id="editorGutter" class="editor-gutter" aria-hidden="true">1</pre>
-        <textarea id="editor" class="editor" spellcheck="false" disabled placeholder="Open a file from the Explorer."></textarea>
-      </div>
-      <div id="editorBanner" class="editor-banner" hidden></div>
-    </div>
+<!-- Command Palette -->
+<div class="cmdk-backdrop" id="cmdkBackdrop" hidden>
+  <div class="cmdk-dialog" role="dialog" aria-label="Command palette">
+    <input class="cmdk-input" id="cmdkInput" placeholder="Type a command or file name…" autocomplete="off">
+    <div class="cmdk-list" id="cmdkList"></div>
+  </div>
+</div>
 
-    <div id="intelView" class="view intel-view" hidden>
-      <div class="intel-grid">
-        <section class="intel-card">
-          <div class="panel-head"><h2>Semantic Code Search</h2></div>
-          <form id="searchForm" class="inline-form">
-            <input id="searchInput" class="search" placeholder="Search symbols, concepts, or code..." autocomplete="off">
-            <button class="primary small" type="submit">Search</button>
-          </form>
-          <div id="searchResults" class="intel-list"></div>
-        </section>
+<!-- Toast notifications -->
+<div class="toast-host" id="toastHost" aria-live="polite"></div>
 
-        <section class="intel-card">
-          <div class="panel-head">
-            <h2>Architecture &amp; Dependencies</h2>
-            <button id="refreshIndex" class="ghost small" type="button">&#8635;</button>
-          </div>
-          <div id="archSummary" class="intel-list"></div>
-        </section>
-
-        <section class="intel-card intel-wide">
-          <div class="panel-head">
-            <h2>Project Memory</h2>
-            <button id="refreshMemory" class="ghost small" type="button">&#8635;</button>
-          </div>
-          <form id="memoryForm" class="inline-form">
-            <select id="memAction">
-              <option value="save">Note</option>
-              <option value="arch">Architecture</option>
-            </select>
-            <input id="memKey" placeholder="Key (e.g. conventions)" autocomplete="off">
-            <input id="memVal" placeholder="Value..." autocomplete="off">
-            <button class="primary small" type="submit">Save</button>
-          </form>
-          <div id="memoryList" class="intel-list"></div>
-        </section>
-      </div>
-    </div>
-
-    <div id="ollamaView" class="view intel-view" hidden>
-      <div class="intel-grid">
-        <section class="intel-card">
-          <div class="panel-head">
-            <h2>Ollama Status</h2>
-            <button id="ollamaRefreshBtn" class="ghost small" type="button">&#8635; Refresh</button>
-          </div>
-          <div id="ollamaStatusBody" class="intel-list muted">Click Refresh to inspect Ollama installation, server status, and privacy mode.</div>
-        </section>
-
-        <section class="intel-card">
-          <div class="panel-head"><h2>Hardware &amp; Recommendations</h2></div>
-          <div id="hardwareBody" class="intel-list muted">Loading hardware summary…</div>
-        </section>
-
-        <section class="intel-card intel-wide">
-          <div class="panel-head">
-            <h2>Installed Local Models</h2>
-            <span id="ollamaModelsMeta" class="muted"></span>
-          </div>
-          <form id="pullForm" class="inline-form">
-            <input id="pullModelInput" class="search" placeholder="Download model (e.g. llama3.2:3b, qwen2.5-coder:7b)" autocomplete="off">
-            <button id="pullModelBtn" class="primary small" type="submit">Download</button>
-            <button id="cancelPullBtn" class="danger small" type="button" hidden>Cancel</button>
-          </form>
-          <div id="pullProgress" class="pull-progress" hidden>
-            <div class="pull-bar"><div id="pullFill" class="pull-fill"></div></div>
-            <div id="pullLabel" class="muted mono">Starting…</div>
-          </div>
-          <div id="ollamaModelsList" class="intel-list muted">No models loaded yet.</div>
-        </section>
-
-        <section class="intel-card intel-wide" id="ollamaInfoCard" hidden>
-          <div class="panel-head">
-            <h2 id="ollamaInfoTitle">Model Info</h2>
-            <button id="closeInfoBtn" class="ghost small" type="button">Close</button>
-          </div>
-          <pre id="ollamaInfoBody" class="intel-pre mono"></pre>
-        </section>
-
-        <section class="intel-card intel-wide">
-          <div class="panel-head"><h2>Local AI Configuration</h2></div>
-          <div class="ollama-form">
-            <label>Ollama URL <input id="cfgOllamaHost" placeholder="http://localhost:11434"></label>
-            <label>Temperature <input id="cfgOllamaTemp" type="number" step="0.05" min="0" max="2"></label>
-            <label>Top P <input id="cfgOllamaTopP" type="number" step="0.05" min="0.05" max="1"></label>
-            <label>Context (num_ctx) <input id="cfgOllamaCtx" type="number" step="512" min="0" max="131072" placeholder="0 = default"></label>
-            <label>Max output tokens <input id="cfgOllamaMaxTok" type="number" step="256" min="128" max="32768"></label>
-            <label>Timeout (sec) <input id="cfgOllamaTimeout" type="number" min="30" max="3600"></label>
-            <label>Keep alive <input id="cfgOllamaKeepAlive" placeholder="5m"></label>
-            <label>Parallel requests <input id="cfgOllamaParallel" type="number" min="1" max="8"></label>
-            <label>Tool calling mode
-              <select id="cfgOllamaToolMode">
-                <option value="auto">Auto (fallback if unsupported)</option>
-                <option value="native">Native only</option>
-                <option value="fallback">Structured JSON fallback</option>
-              </select>
-            </label>
-          </div>
-          <div class="setting-row" style="margin-top:10px;">
-            <label class="check" title="Block all cloud providers; prompts stay on your configured local Ollama server">
-              <input type="checkbox" id="cfgLocalOnly"> Local-only privacy mode (never use cloud APIs)
-            </label>
-          </div>
-          <div class="setting-row" style="margin-top:8px;">
-            <button id="saveOllamaCfgBtn" class="primary small" type="button">Save Local Config</button>
-            <span id="ollamaCfgStatus" class="muted"></span>
-          </div>
-          <p class="hint">Local Ollama settings are stored separately from cloud API keys. Forge never silently falls back from Ollama to a cloud provider.</p>
-        </section>
-      </div>
-    </div>
-
-    <div class="terminal">
-      <div class="term-head">
-        <h2>Terminal</h2>
-        <span class="muted mono" id="termCwd"></span>
-        <span class="spacer"></span>
-        <button id="termClear" class="ghost small" type="button">Clear</button>
-      </div>
-      <pre id="termOut" class="term-out"></pre>
-      <form id="termForm" class="term-form">
-        <span class="prompt">$</span>
-        <input id="termInput" autocomplete="off" spellcheck="false" placeholder="Type a command and press Enter (Up/Down for history)">
-        <button class="ghost small" type="submit">Run</button>
-      </form>
-    </div>
-  </section>
-</main>
 <script src="app.js"></script>
 </body>
 </html>

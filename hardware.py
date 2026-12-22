@@ -138,6 +138,7 @@ def _detect_gpu():
                 "name": name,
                 "vram_gb": vram_gb,
                 "backend": "CUDA",
+                "gpu_confirmed_for_inference": False,
             }
 
     # AMD ROCm via rocm-smi
@@ -155,6 +156,7 @@ def _detect_gpu():
                 "name": name,
                 "vram_gb": 0.0,
                 "backend": "ROCm",
+                "gpu_confirmed_for_inference": False,
             }
 
     # Apple Silicon unified memory
@@ -166,7 +168,38 @@ def _detect_gpu():
             "name": chip,
             "vram_gb": 0.0,
             "backend": "Metal (unified memory)",
+            "gpu_confirmed_for_inference": False,
         }
+
+    # Intel integrated / discrete GPU detection (Linux lspci / Windows CIM)
+    if platform.system().lower() == "linux" and shutil.which("lspci"):
+        out = _run_cmd(["lspci"])
+        for line in (out or "").splitlines():
+            low = line.lower()
+            if ("vga" in low or "display" in low or "3d" in low) and "intel" in low:
+                name = line.split(":", 2)[-1].strip() if ":" in line else "Intel GPU"
+                return {
+                    "available": True,
+                    "vendor": "intel",
+                    "name": name,
+                    "vram_gb": 0.0,
+                    "backend": "Intel (verify Ollama GPU support via /api/ps)",
+                    "gpu_confirmed_for_inference": False,
+                }
+    elif os.name == "nt":
+        out = _run_cmd(["powershell", "-NoProfile", "-Command",
+                        "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join '`n'"])
+        for line in (out or "").splitlines():
+            low = line.lower()
+            if "intel" in low:
+                return {
+                    "available": True,
+                    "vendor": "intel",
+                    "name": line.strip(),
+                    "vram_gb": 0.0,
+                    "backend": "Intel (verify Ollama GPU support via /api/ps)",
+                    "gpu_confirmed_for_inference": False,
+                }
 
     return {
         "available": False,
@@ -174,6 +207,7 @@ def _detect_gpu():
         "name": "",
         "vram_gb": 0.0,
         "backend": "CPU",
+        "gpu_confirmed_for_inference": False,
     }
 
 
@@ -253,6 +287,12 @@ def recommend_for_hardware(hw=None):
                 "Ollama can accelerate models using shared system memory. Leave 4–6 GB free for macOS."
                 % gpu.get("name", "Apple Silicon")
             )
+        elif gpu.get("vendor") == "intel":
+            guidance = (
+                "Intel GPU detected (%s). Hardware detection does NOT guarantee Ollama GPU acceleration — "
+                "check the Running Models panel (/api/ps) after loading a model to confirm GPU vs CPU execution."
+                % gpu.get("name", "Intel GPU")
+            )
         elif vram > 0:
             guidance = (
                 "GPU detected: %s (%.1f GB VRAM, %s). Models smaller than ~%.1f GB fit fully on GPU "
@@ -272,14 +312,49 @@ def recommend_for_hardware(hw=None):
             % (ram_total, ram_avail)
         )
 
+    # Filter out models likely to exhaust available RAM/VRAM or disk space.
+    mem_budget = vram if (has_gpu and vram >= 4.0) else (ram_avail if ram_avail > 0 else (ram_total or 8.0))
+    disk_free = float(hw.get("disk_free_gb") or 0.0)
+    recommended = []
+    skipped = []
+    for item in MODEL_TIERS[tier]:
+        est_ram = float(item.get("ram_gb") or 0.0)
+        # Allow a small slack when GPU + system RAM coexist, otherwise stay strictly under budget
+        if est_ram > 0 and (ram_total > 0 or vram > 0) and est_ram > max(ram_total, vram, mem_budget) * 0.95:
+            skipped.append({"name": item["name"], "reason": "needs ~%d GB RAM/VRAM" % int(est_ram)})
+            continue
+        if disk_free > 0 and est_ram > 0 and disk_free < (est_ram * 0.9):
+            skipped.append({"name": item["name"], "reason": "low disk space (%.1f GB free)" % disk_free})
+            continue
+        recommended.append(dict(item))
+    if not recommended and tier != "light":
+        for item in MODEL_TIERS["light"]:
+            est_ram = float(item.get("ram_gb") or 0.0)
+            if not (disk_free > 0 and disk_free < est_ram):
+                recommended.append(dict(item))
+    if not recommended:
+        recommended = [dict(MODEL_TIERS["light"][0])]
+
     if hw.get("disk_free_gb") and hw["disk_free_gb"] < 10.0:
         guidance += " Warning: low disk space (%.1f GB free) — check model size before pulling." % hw["disk_free_gb"]
+    if skipped:
+        guidance += " Skipped %d model(s) to avoid memory/disk exhaustion." % len(skipped)
 
     return {
         "tier": tier,
         "recommended_ctx": ctx,
         "recommended_parallel": parallel,
-        "recommended_models": list(MODEL_TIERS[tier]),
+        "recommended_models": recommended,
+        "skipped_models": skipped,
         "all_tiers": {k: list(v) for k, v in MODEL_TIERS.items()},
+        "tier_guide": {
+            "light": "Lightweight (1.5B–3B, ~3–4 GB RAM) — responsive on CPU or small GPUs.",
+            "medium": "Balanced (6.7B–7B, ~8 GB RAM/VRAM) — strong coding and tool calling.",
+            "large": "Advanced (13B–32B, ~14–28+ GB RAM/VRAM) — best quality when memory allows.",
+        },
+        "inference_backend_note": (
+            "Detected hardware is separate from active inference backend. "
+            "Load a model and inspect /api/ps to confirm actual GPU vs CPU placement."
+        ),
         "execution_guidance": guidance,
     }

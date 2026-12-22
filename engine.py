@@ -321,6 +321,7 @@ class AgentLoop:
         self.provider_options = dict(provider_options or {})
         self.base_url = base_url
         self.local_only = bool(local_only)
+        self._sys_cache = None
         self.messages = []
         self.stats = Stats()
         self.available_tools = tools_for(tool_names)
@@ -347,6 +348,8 @@ class AgentLoop:
 
     # ---------- system prompt ----------
     def system_prompt(self):
+        if self._sys_cache is not None:
+            return self._sys_cache
         index = self.ctx.index
         parts = [BASE_RULES, ROLE_PROMPTS.get(self.role, "")]
         if self.available_tools:
@@ -370,7 +373,8 @@ class AgentLoop:
                 pass
         if self.extra_system:
             parts.append(self.extra_system)
-        return "\n\n".join(p for p in parts if p)
+        self._sys_cache = "\n\n".join(p for p in parts if p)
+        return self._sys_cache
 
     # ---------- request helpers ----------
     def _request_messages(self):
@@ -439,6 +443,7 @@ class AgentLoop:
     def _invalidate_read_cache(self):
         with self._cache_lock:
             self._read_cache.clear()
+            self._sys_cache = None
 
     # ---------- tool execution ----------
     def _run_calls(self, calls):
@@ -482,6 +487,17 @@ class AgentLoop:
         return [one(c) for c in calls]
 
     # ---------- main loop ----------
+    def _max_context_chars(self):
+        """Scale message compression budget to the configured local Ollama num_ctx."""
+        if self.provider == "ollama":
+            num_ctx = self.provider_options.get("num_ctx")
+            try:
+                if num_ctx and int(num_ctx) > 0:
+                    return max(6_000, min(140_000, int(int(num_ctx) * 3.0)))
+            except (TypeError, ValueError):
+                pass
+        return 140_000
+
     def run(self, task, context_block=""):
         self._task_query = task or ""
         self.messages.append({"role": "user", "content": task})
@@ -496,7 +512,7 @@ class AgentLoop:
                         "messages": self.messages, "stats": self.stats.snapshot(),
                         "reason": "cancelled", "role": self.role}
             self.stats.steps += 1
-            compress_messages(self.messages)
+            compress_messages(self.messages, max_chars=self._max_context_chars())
             try:
                 reply = self._call_model()
             except providers.ProviderError as exc:
