@@ -372,6 +372,69 @@ class Memory:
         with self._lock:
             return list(self.data.get("tasks") or [])[-limit:][::-1]
 
+    # ---------- persistent task checkpoints (interruption recovery) ----------
+    def _checkpoint_dir(self):
+        return self.root / ".agent" / "checkpoints"
+
+    def _safe_task_id(self, task_id):
+        raw = str(task_id or "").strip()
+        if not raw or ".." in raw or "/" in raw or "\\" in raw or not re.match(r"^[A-Za-z0-9_.-]{1,80}$", raw):
+            raise ValueError("Invalid task id.")
+        return raw
+
+    def save_checkpoint(self, task_id, state):
+        """Atomically persist a secret-redacted task checkpoint for recovery."""
+        tid = self._safe_task_id(task_id)
+        payload = redact_deep({
+            "task_id": tid,
+            "updated_at": time.time(),
+            "task": str(state.get("task") or "")[:4000],
+            "mode": str(state.get("mode") or "solo"),
+            "status": str(state.get("status") or "running"),
+            "task_plan": state.get("task_plan") or {},
+            "changed": list(state.get("changed") or [])[:100],
+            "summary": str(state.get("summary") or "")[:2000],
+        })
+        with self._lock:
+            _atomic_write_json(self._checkpoint_dir() / (tid + ".json"), payload)
+        return payload
+
+    def load_checkpoint(self, task_id):
+        tid = self._safe_task_id(task_id)
+        path = self._checkpoint_dir() / (tid + ".json")
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def list_checkpoints(self, limit=15):
+        cdir = self._checkpoint_dir()
+        if not cdir.is_dir():
+            return []
+        items = []
+        for p in sorted(cdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:limit]:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    items.append(data)
+            except (OSError, ValueError):
+                continue
+        return items
+
+    def clear_checkpoint(self, task_id):
+        tid = self._safe_task_id(task_id)
+        path = self._checkpoint_dir() / (tid + ".json")
+        try:
+            if path.is_file():
+                path.unlink()
+                return True
+        except OSError:
+            pass
+        return False
+
     # ---------- conversations ----------
     def save_conversation(self, task_id, messages):
         """Store a compact, secret-redacted copy of the conversation for project memory."""

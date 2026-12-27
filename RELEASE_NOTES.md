@@ -1,6 +1,6 @@
-# Forge v1.3.0
+# Forge v1.4.0
 
-Forge v1.3.0 upgrades Forge into a structured, autonomous **AI software engineering agent platform** with an explicit **Planner** role (11 specialist roles total), dependency-linked **subtask execution & replanning on failure**, **thread-safe per-file write reservations**, **strict Local-only enforcement across every Ollama API endpoint**, **Code Studio Go-to-Line / Safe Format / Git Status / Diagnostics**, **12 built-in engineering workflows**, and **prompt-injection boundary hardening** — with zero external dependencies and full Python 3.9+ / Windows compatibility.
+Forge v1.4.0 adds **adaptive `auto` Solo/Team execution routing**, **persistent secret-redacted task checkpoints & interruption recovery**, **hardware-aware automatic model selection (CPU-first 16 GB RAM + Intel GPU aware)**, **cross-file symbol search**, **project-wide redacted grep**, **file change history**, and **safe preview-first identifier refactoring** — preserving every v1.3.0 capability, zero external dependencies, and full Python 3.9+ / Windows compatibility.
 
 ## Downloads
 
@@ -13,35 +13,29 @@ Forge v1.3.0 upgrades Forge into a structured, autonomous **AI software engineer
 
 Direct link to the exe: https://github.com/prudhvicharan223/Forge/releases/latest/download/Forge-Windows.exe
 
-## What's New in v1.3.0
+## What's New in v1.4.0
 
-### Next-Generation Agent Intelligence & 11-Role Multi-Agent System
-- **Explicit `planner` role** (`SPECIALIST_ROLES`, `ROLE_PROMPTS`, `SPECIALIST_LABELS`, Live Agent Pipeline UI) decomposing complex multi-domain tasks into ordered subtasks with explicit non-overlapping file ownership.
-- **Structured subtask DAG (`analyze_task`)** tracking `pending` / `running` / `completed` / `failed` states emitted via real `plan` and `subtask_update` events — displayed in the live **Execution Plan** bar in the Workspace.
-- **Dynamic replanning (`replan_after_failure`)** appending targeted root-cause repair subtasks when verification fails.
-- **Thread-safe per-file write reservation** (`MessageBus.acquire_files` / `release_files`) detecting and flagging concurrent ownership conflicts across parallel specialist stages.
-- **Focused context injection** via `CodeIndex.relevant_context()` combining BM25 ranking, symbol signatures, imports, and affected tests within a strict character budget.
+### Adaptive Intelligence & Persistent Recovery
+- **Adaptive `auto` mode (`choose_execution_mode()` in `agent_comm.py`)**: Automatically chooses lean `solo` execution for focused tasks and deploys the multi-agent `team` pipeline only when multi-domain complexity warrants it.
+- **Persistent task checkpoints (`memory.py`)**: Saves atomic, secret-redacted checkpoints in `.agent/checkpoints/` on subtask updates, clears them automatically on completion, and allows resuming interrupted tasks via `GET /api/checkpoints` and `POST /api/chat` (`resume_task_id`).
+- **Resume banner in Workspace**: Surfaces interrupted task checkpoints directly in the UI for one-click continuation.
 
-### Code Intelligence & Engineering Workflows
-- **Config indexing**: `.yaml`, `.yml`, `.toml`, and `.xml` files are now indexed and searchable alongside Python, JS/TS, Java, C, C++, Rust, Go, HTML, CSS, SQL, JSON, Markdown, and Shell.
-- **12 real engineering workflows (`GET /api/workflows`)**: Explain Codebase, Generate Project, Multi-File Feature, Debug Issue, Generate & Run Tests, Refactor Code, Security Audit, Optimize Performance, Technical Docs, Analyze Git Changes, Regression Check, and Explain Error & Fix — wired straight into Forge's Orchestrator.
+### Hardware-Aware Local Model Selection
+- **`select_best_model_for_task()` (`hardware.py`) & `POST /api/ollama/recommend_model`**: Selects the best installed local Ollama model for task complexity (`simple` / `moderate` / `complex`) while prioritizing CPU-first reliability on 16 GB RAM / Intel integrated graphics systems (never assuming unverified GPU acceleration).
+- Strict `local_only` enforcement applies across `POST /api/ollama/recommend_model` and all `/api/ollama/*` routes.
 
-### Strict Local-Only Privacy & Security Hardening
-- **Closed all Ollama endpoint gaps (`server.py`)**: `_require_allowed_ollama_host()` enforces `local_only` across **every** `/api/ollama/*` route (`status`, `models`, `running`, `show`, `pull`, `load`, `unload`, `delete`, `generate`), rejecting public remote endpoints with HTTP `400`.
-- **Prompt-injection resistance (`engine.py`)**: Added explicit untrusted-content boundary rules to `BASE_RULES` treating external files, web pages, READMEs, and tool outputs as untrusted data.
-
-### Code Studio Upgrades
-- **Go to Line (`Ctrl/Cmd+G`)** button and shortcut.
-- **Safe offline formatting (`Shift+Alt+F`, `POST /api/format`)**: JSON pretty-printing with validation, trailing whitespace trimming, newline normalization, and syntax checking.
-- **Structured syntax diagnostics (`POST /api/file`)**: Returns `diagnostics: [{line, message, severity}]` with one-click **Jump to line** inside the editor banner.
-- **Git Status strip (`GET /api/git/status`)**: Shows current branch and modified/added/deleted/untracked files inside the Explorer — click any file to jump directly into the Diff Viewer.
+### Code Studio Upgrades & APIs
+- **Cross-file symbol search (`GET /api/symbols?q=`)**: Instant navigation to functions, classes, and definitions across the indexed codebase with direct jump-to-line.
+- **Project-wide grep (`GET /api/grep?q=`)**: Fast literal text search across indexed files with automatic secret redaction.
+- **File change history (`GET /api/history?path=`)**: Real history via `git log` with automatic fallback to `.agent/backups`.
+- **Safe identifier rename (`POST /api/refactor/rename`)**: Whole-word regex refactor with preview mode (`apply=false`), syntax validation, atomic backup, and confirmation before writing.
 
 ## Quick Start
 
 ### Windows
 1. Download `Forge-Windows.exe` and place it in your project folder (or pass `--cwd C:\path\to\project`).
 2. Run it — Forge opens at `http://127.0.0.1:8765`.
-3. Configure a cloud API key in `.env`, or install [Ollama](https://ollama.com/download), run `ollama serve`, and pull a model from **AI Models**.
+3. Choose **Auto** mode (default recommended), configure a cloud key in `.env`, or run `ollama serve`.
 
 ### macOS & Linux
 ```bash

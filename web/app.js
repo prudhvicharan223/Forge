@@ -779,9 +779,11 @@
         auto_approve: $("autoApprove").checked,
         max_steps: parseInt($("maxStepsInput").value, 10) || 25,
         max_repairs: parseInt($("maxRepairsInput").value, 10),
-        context_files: contextFiles
+        context_files: contextFiles,
+        resume_task_id: state.resumeTaskId || undefined
       }
     }).then(function (data) {
+      state.resumeTaskId = null;
       state.taskId = data.task_id;
       state.since = 0;
       state.polling = true;
@@ -1531,7 +1533,7 @@
       $("rootPath").textContent = data.root_path;
       $("crumbRoot").textContent = data.root;
       $("termCwd").textContent = data.root_path;
-      $("brandVersion").textContent = "v" + (data.version || "1.3.0");
+      $("brandVersion").textContent = "v" + (data.version || "1.4.0");
       $("footerTools").textContent = (data.tool_count || 0) + " tools";
       var scope = data.ollama_host_scope || "localhost";
       var scopeChip = $("endpointScopeChip");
@@ -1741,6 +1743,66 @@
         }).catch(function (err) { toast("Format failed: " + err.message, "err"); });
     });
     $("gitRefreshBtn").addEventListener("click", loadGitStatus);
+    $("symbolsBtn").addEventListener("click", function () {
+      var q = window.prompt("Search symbols across project (leave blank for all):", "");
+      if (q === null) return;
+      api("/api/symbols?q=" + encodeURIComponent(q.trim())).then(function (data) {
+        var syms = data.symbols || [];
+        if (!syms.length) { toast("No matching symbols found", "info"); return; }
+        var lines = syms.slice(0, 12).map(function (s, i) {
+          return (i + 1) + ". " + s.name + s.signature + " (" + s.path + ":" + s.line + ")";
+        });
+        var pick = window.prompt("Symbols:\n" + lines.join("\n") + "\n\nEnter number to open:", "1");
+        var idx = parseInt(pick, 10) - 1;
+        if (!isNaN(idx) && syms[idx]) {
+          openFile(syms[idx].path);
+          setTimeout(function () { jumpToLine(syms[idx].line); }, 250);
+        }
+      }).catch(function (err) { toast("Symbol search failed: " + err.message, "err"); });
+    });
+    $("historyBtn").addEventListener("click", function () {
+      var tab = getTab(state.activeTabPath);
+      if (!tab) { toast("Open a file first", "info"); return; }
+      api("/api/history?path=" + encodeURIComponent(tab.path)).then(function (data) {
+        var entries = data.entries || [];
+        var banner = $("editorBanner");
+        banner.hidden = false;
+        banner.className = "editor-banner ok";
+        banner.textContent = entries.length
+          ? "History (" + tab.path + "): " + entries.slice(0, 5).map(function (e) { return e.ref + " " + e.summary; }).join(" · ")
+          : "No git or backup history yet for " + tab.path;
+      }).catch(function (err) { toast("History failed: " + err.message, "err"); });
+    });
+    $("renameBtn").addEventListener("click", function () {
+      var tab = getTab(state.activeTabPath);
+      if (!tab) { toast("Open a file first", "info"); return; }
+      var oldName = window.prompt("Identifier to rename in " + tab.path + ":");
+      if (!oldName) return;
+      var newName = window.prompt("New identifier name for '" + oldName + "':");
+      if (!newName) return;
+      api("/api/refactor/rename", { method: "POST", body: { path: tab.path, old_name: oldName, new_name: newName, apply: false } })
+        .then(function (prev) {
+          if (!prev.ok) { toast(prev.warning || "Rename aborted (syntax error)", "err"); return; }
+          if (!prev.count) { toast("No occurrences of '" + oldName + "' found", "info"); return; }
+          if (!window.confirm("Rename " + prev.count + " occurrence(s) of '" + oldName + "' → '" + newName + "' in " + tab.path + "?")) return;
+          return api("/api/refactor/rename", { method: "POST", body: { path: tab.path, old_name: oldName, new_name: newName, apply: true } })
+            .then(function () { openFile(tab.path); toast("Renamed " + prev.count + " occurrence(s)", "ok"); });
+        }).catch(function (err) { toast("Rename failed: " + err.message, "err"); });
+    });
+    api("/api/checkpoints").then(function (data) {
+      var list = data.checkpoints || [];
+      if (!list.length) return;
+      var latest = list[0];
+      $("checkpointsBar").hidden = false;
+      $("ckptLabel").textContent = (latest.task || latest.task_id).slice(0, 72) + " (" + latest.status + ")";
+      $("resumeCkptBtn").addEventListener("click", function () {
+        $("taskInput").value = latest.task || "Continue interrupted task";
+        state.resumeTaskId = latest.task_id;
+        $("checkpointsBar").hidden = true;
+        $("taskInput").focus();
+        toast("Loaded checkpoint " + latest.task_id + " — press Run Task to resume", "ok");
+      });
+    }).catch(function () {});
     loadWorkflows();
     loadGitStatus();
     $("findInput").addEventListener("input", updateFindCount);

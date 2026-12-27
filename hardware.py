@@ -7,6 +7,7 @@ only the Python standard library (POSIX + macOS + Windows compatible).
 import ctypes
 import os
 import platform
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -358,3 +359,63 @@ def recommend_for_hardware(hw=None):
         ),
         "execution_guidance": guidance,
     }
+
+
+def select_best_model_for_task(complexity, installed_models, hw=None):
+    """Select the best installed local Ollama model for a task's complexity & hardware.
+
+    Honest about CPU-first systems (including 16 GB RAM + Intel integrated GPU):
+    prefers compact 1.5B–3B models for simple tasks and 7B-class models for complex
+    tasks when RAM allows, avoiding oversized models that risk OOM or slow swapping.
+    """
+    names = []
+    for item in installed_models or []:
+        name = item.get("name") if isinstance(item, dict) else str(item or "")
+        if name.strip():
+            names.append(name.strip())
+    if not names:
+        return {"model": None, "reason": "No local Ollama models installed."}
+
+    comp = str(complexity or "moderate").lower()
+    hw_info = hw or {}
+    ram_avail = float(hw_info.get("ram_available_gb") or hw_info.get("ram_total_gb") or 16.0)
+    gpu = hw_info.get("gpu") or {}
+    has_confirmed_vram = bool(gpu.get("available")) and float(gpu.get("vram_gb") or 0.0) >= 6.0 and gpu.get("vendor") != "intel"
+
+    def param_billions(n):
+        m = re.search(r"(\d+(?:\.\d+)?)\s*b\b", n.lower())
+        return float(m.group(1)) if m else 7.0
+
+    def is_coder(n):
+        low = n.lower()
+        return any(k in low for k in ("coder", "code", "codellama", "deepseek-coder", "starcoder", "qwen2.5-coder"))
+
+    scored = []
+    for n in names:
+        pb = param_billions(n)
+        score = 2.0 if is_coder(n) else 0.0
+        if comp == "simple":
+            # Prefer fast compact models (<=4B)
+            score += 4.0 if pb <= 4.0 else (1.5 if pb <= 8.0 else -3.0)
+        elif comp == "complex" and (has_confirmed_vram or ram_avail >= 8.0):
+            # Prefer capable 6B–8B models on 16 GB RAM CPU-first systems; allow 13B–14B with >=14 GB free or GPU
+            if 6.0 <= pb <= 8.5:
+                score += 4.5
+            elif 8.5 < pb <= 14.0 and (has_confirmed_vram or ram_avail >= 14.0):
+                score += 4.0
+            elif pb < 6.0:
+                score += 1.5
+            elif has_confirmed_vram:
+                score += 3.0
+            else:
+                score -= 2.5
+        else:
+            # Balanced / CPU-first 16 GB RAM: sweet spot is 3B–8B
+            score += 4.0 if 3.0 <= pb <= 8.0 else (1.0 if pb < 3.0 else -2.0)
+        scored.append((score, pb, n))
+    scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+    chosen = scored[0][2]
+    reason = "Selected %s for %s task (CPU-first safe budget: %.1f GB RAM, confirmed dedicated GPU: %s)." % (
+        chosen, comp, ram_avail, "yes" if has_confirmed_vram else "no",
+    )
+    return {"model": chosen, "reason": reason, "candidates": len(names)}
