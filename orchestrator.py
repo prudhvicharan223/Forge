@@ -233,10 +233,22 @@ class Orchestrator:
                 if code not in (0, None):
                     issues.append("Tests failed (exit code %s):\n%s" % (code, output[-3000:]))
         diagnosis = parse_failure_context(issues, root=self.root, index=self.index) if issues else None
+        changed = self._changed_files()
+        affected_tests = []
+        if changed:
+            try:
+                affected_tests = list(self.index.impact_of(changed, max_depth=3).get("affected_tests") or [])[:12]
+            except Exception:
+                affected_tests = []
+        if diagnosis is not None and affected_tests:
+            extra = "Affected tests: " + ", ".join(affected_tests)
+            diagnosis["affected_tests"] = affected_tests
+            diagnosis["brief"] = (diagnosis.get("brief", "") + ("\n" if diagnosis.get("brief") else "") + extra).strip()
         result = {
             "ran": ran, "ok": not issues, "issues": issues, "repairs": 0,
             "command": command if ran else "", "output": output[-4000:],
-            "test_found": bool(command), "changed": self._changed_files(),
+            "test_found": bool(command), "changed": changed,
+            "affected_tests": affected_tests,
             "diagnosis": diagnosis,
         }
         self.emit("verify", **result)
@@ -443,10 +455,11 @@ class Orchestrator:
                             SPECIALIST_LABELS.get(role, role),
                         )
                     )
+                    before_files = set(self._changed_files())
                     res = self._run_loop(role, sp_prompt, total, logs,
                                          label=SPECIALIST_LABELS.get(role, role))
-                    touched = self._changed_files()
-                    _granted, denied = self.bus.acquire_files(role, touched)
+                    own_files = sorted(set(self._changed_files()) - before_files)
+                    _granted, denied = self.bus.acquire_files(role, own_files)
                     if denied:
                         for d in denied:
                             self.bus.send(
@@ -461,7 +474,7 @@ class Orchestrator:
                         sender=role, recipient="all", kind="handoff",
                         subject="%s handoff" % SPECIALIST_LABELS.get(role, role),
                         body=(res.get("text") or "")[:800],
-                        files=touched,
+                        files=own_files,
                         priority=7,
                     )
                     return role, res

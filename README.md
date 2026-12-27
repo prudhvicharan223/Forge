@@ -121,6 +121,11 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
   3. **Verification & Debugger** run syntax checks and tests, replanning (`replan_after_failure`) on failures.
   4. **Code Reviewer**, **Security**, and **Optimizer** review the changes in parallel.
 
+## v1.4.1 Highlights
+
+- **Bug fixes from v1.4.0 audit**: Clears stale `.pyc` bytecode on `.py` rewrites (`tools.py`), excludes embedding models in `select_best_model_for_task()`, ranks symbol matches before truncation, adds binary-file guards to `/api/grep` and `/api/refactor/rename`, scopes specialist file reservations to `own_files`, attaches `affected_tests` to debugger diagnostics, adds persistent checkpoint dismissal (`POST /api/checkpoints/delete`), and blocks identifier rename on dirty tabs.
+- **Repeatable benchmark suite**: Run `python3 -m tests.bench_v141` for live completion, repair, recovery, token, RSS, and indexing metrics.
+
 ## v1.4.0 Highlights
 
 - **Adaptive `auto` execution routing**: `choose_execution_mode()` automatically selects `solo` for focused tasks and `team` for multi-domain tasks (`mode: "auto"` in UI, `Orchestrator`, and `/api/settings`).
