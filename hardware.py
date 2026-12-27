@@ -369,12 +369,18 @@ def select_best_model_for_task(complexity, installed_models, hw=None):
     tasks when RAM allows, avoiding oversized models that risk OOM or slow swapping.
     """
     names = []
+    embed_markers = ("embed", "bge-", "minilm", "rerank")
     for item in installed_models or []:
         name = item.get("name") if isinstance(item, dict) else str(item or "")
-        if name.strip():
-            names.append(name.strip())
+        clean = name.strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if any(m in low for m in embed_markers):
+            continue
+        names.append(clean)
     if not names:
-        return {"model": None, "reason": "No local Ollama models installed."}
+        return {"model": None, "reason": "No suitable local Ollama chat/code models installed."}
 
     comp = str(complexity or "moderate").lower()
     hw_info = hw or {}

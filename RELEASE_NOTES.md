@@ -1,6 +1,6 @@
-# Forge v1.4.0
+# Forge v1.4.1
 
-Forge v1.4.0 adds **adaptive `auto` Solo/Team execution routing**, **persistent secret-redacted task checkpoints & interruption recovery**, **hardware-aware automatic model selection (CPU-first 16 GB RAM + Intel GPU aware)**, **cross-file symbol search**, **project-wide redacted grep**, **file change history**, and **safe preview-first identifier refactoring** — preserving every v1.3.0 capability, zero external dependencies, and full Python 3.9+ / Windows compatibility.
+Forge v1.4.1 is a **post-release intelligence, reliability, and bug-fix upgrade** addressing real issues discovered during the v1.4.0 audit.
 
 ## Downloads
 
@@ -13,38 +13,13 @@ Forge v1.4.0 adds **adaptive `auto` Solo/Team execution routing**, **persistent 
 
 Direct link to the exe: https://github.com/prudhvicharan223/Forge/releases/latest/download/Forge-Windows.exe
 
-## What's New in v1.4.0
-
-### Adaptive Intelligence & Persistent Recovery
-- **Adaptive `auto` mode (`choose_execution_mode()` in `agent_comm.py`)**: Automatically chooses lean `solo` execution for focused tasks and deploys the multi-agent `team` pipeline only when multi-domain complexity warrants it.
-- **Persistent task checkpoints (`memory.py`)**: Saves atomic, secret-redacted checkpoints in `.agent/checkpoints/` on subtask updates, clears them automatically on completion, and allows resuming interrupted tasks via `GET /api/checkpoints` and `POST /api/chat` (`resume_task_id`).
-- **Resume banner in Workspace**: Surfaces interrupted task checkpoints directly in the UI for one-click continuation.
-
-### Hardware-Aware Local Model Selection
-- **`select_best_model_for_task()` (`hardware.py`) & `POST /api/ollama/recommend_model`**: Selects the best installed local Ollama model for task complexity (`simple` / `moderate` / `complex`) while prioritizing CPU-first reliability on 16 GB RAM / Intel integrated graphics systems (never assuming unverified GPU acceleration).
-- Strict `local_only` enforcement applies across `POST /api/ollama/recommend_model` and all `/api/ollama/*` routes.
-
-### Code Studio Upgrades & APIs
-- **Cross-file symbol search (`GET /api/symbols?q=`)**: Instant navigation to functions, classes, and definitions across the indexed codebase with direct jump-to-line.
-- **Project-wide grep (`GET /api/grep?q=`)**: Fast literal text search across indexed files with automatic secret redaction.
-- **File change history (`GET /api/history?path=`)**: Real history via `git log` with automatic fallback to `.agent/backups`.
-- **Safe identifier rename (`POST /api/refactor/rename`)**: Whole-word regex refactor with preview mode (`apply=false`), syntax validation, atomic backup, and confirmation before writing.
-
-## Quick Start
-
-### Windows
-1. Download `Forge-Windows.exe` and place it in your project folder (or pass `--cwd C:\path\to\project`).
-2. Run it — Forge opens at `http://127.0.0.1:8765`.
-3. Choose **Auto** mode (default recommended), configure a cloud key in `.env`, or run `ollama serve`.
-
-### macOS & Linux
-```bash
-git clone https://github.com/prudhvicharan223/Forge.git forge
-cd forge
-python3 agent.py --serve --open
-```
-
-## Optional Live Ollama Test
-```bash
-FORGE_TEST_LIVE_OLLAMA=1 python3 -m unittest tests/test_ollama_live.py -v
-```
+## Bugs Fixed & Reliability Improvements
+- **Stale `.pyc` bytecode invalidation (`tools.py`)**: `_atomic_write_text()` now clears matching `__pycache__/<stem>.*.pyc` files whenever a `.py` file is rewritten, preventing false test failures caused by same-second identical-size edits during autonomous edit-test-repair cycles.
+- **Hardware model selection (`hardware.py`)**: `select_best_model_for_task()` now filters out embedding/rerank models (`embed`, `bge-`, `minilm`, `rerank`) so embedding models are never picked for coding tasks.
+- **Cross-file symbol search (`server.py`)**: `search_symbols()` now ranks exact and prefix matches across the full index *before* truncating to `limit`, preventing exact matches in later files from being shadowed.
+- **Binary-file guards (`server.py`)**: `project_grep()` skips binary files containing null bytes, and `refactor_rename()` rejects binary files and enforces the 1 MB file limit.
+- **Accurate specialist file ownership (`orchestrator.py`)**: `run_specialist()` now snapshots previously changed files and only registers files newly modified by that specialist (`own_files`), eliminating bogus cross-stage ownership conflicts.
+- **Affected-test diagnostics (`orchestrator.py`)**: `verify()` now attaches `affected_tests` from `CodeIndex.impact_of(changed)` directly into the verification result and debugger diagnostic brief.
+- **Persistent checkpoint dismissal (`server.py`, `web/*`)**: Added `POST /api/checkpoints/delete` and a **Dismiss** button in the interrupted checkpoint banner.
+- **Unsaved rename protection (`web/app.js`)**: Blocks **Rename** when the active tab has unsaved edits so unsaved changes are never overwritten.
+- **Repeatable benchmark suite (`tests/bench_v141.py`)**: Measures completion rate, first-attempt success, repair success, recovery success, duration, tokens, peak RSS, and 250-file indexing latency.

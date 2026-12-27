@@ -1533,7 +1533,7 @@
       $("rootPath").textContent = data.root_path;
       $("crumbRoot").textContent = data.root;
       $("termCwd").textContent = data.root_path;
-      $("brandVersion").textContent = "v" + (data.version || "1.4.0");
+      $("brandVersion").textContent = "v" + (data.version || "1.4.1");
       $("footerTools").textContent = (data.tool_count || 0) + " tools";
       var scope = data.ollama_host_scope || "localhost";
       var scopeChip = $("endpointScopeChip");
@@ -1776,6 +1776,10 @@
     $("renameBtn").addEventListener("click", function () {
       var tab = getTab(state.activeTabPath);
       if (!tab) { toast("Open a file first", "info"); return; }
+      if (tab.dirty) {
+        toast("Save your unsaved changes before renaming an identifier", "err");
+        return;
+      }
       var oldName = window.prompt("Identifier to rename in " + tab.path + ":");
       if (!oldName) return;
       var newName = window.prompt("New identifier name for '" + oldName + "':");
@@ -1801,6 +1805,13 @@
         $("checkpointsBar").hidden = true;
         $("taskInput").focus();
         toast("Loaded checkpoint " + latest.task_id + " — press Run Task to resume", "ok");
+      });
+      $("dismissCkptBtn").addEventListener("click", function () {
+        api("/api/checkpoints/delete", { method: "POST", body: { task_id: latest.task_id } })
+          .then(function () {
+            $("checkpointsBar").hidden = true;
+            toast("Checkpoint dismissed", "ok");
+          }).catch(function (err) { toast("Dismiss failed: " + err.message, "err"); });
       });
     }).catch(function () {});
     loadWorkflows();

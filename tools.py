@@ -414,6 +414,11 @@ def _atomic_write_text(path, content):
             except OSError:
                 pass
         os.replace(tmp_name, path)
+        if path.suffix.lower() == ".py":
+            pycache = path.parent / "__pycache__"
+            if pycache.is_dir():
+                for pyc in pycache.glob(path.stem + ".*.pyc"):
+                    _remove(pyc)
     except Exception:
         _remove(tmp_name)
         raise

@@ -561,7 +561,7 @@ class App:
         }
 
     def search_symbols(self, query, limit=40):
-        """Cross-file symbol search backed by CodeIndex."""
+        """Cross-file symbol search backed by CodeIndex, ranked before truncation."""
         q = (query or "").strip().lower()
         self.index.refresh()
         hits = []
@@ -571,22 +571,31 @@ class App:
                     name = str(sym.get("name") or "")
                     if not name:
                         continue
-                    if q and q not in name.lower() and q not in rel.lower():
+                    name_low = name.lower()
+                    if q and q not in name_low and q not in rel.lower():
                         continue
-                    hits.append({
-                        "path": rel,
-                        "name": name,
-                        "kind": sym.get("kind") or "symbol",
-                        "line": int(sym.get("line") or 1),
-                        "signature": sym.get("signature") or "",
-                    })
-                    if len(hits) >= limit:
-                        return hits
-        hits.sort(key=lambda h: (0 if q and h["name"].lower().startswith(q) else 1, h["name"].lower(), h["path"]))
-        return hits[:limit]
+                    rank = (
+                        0 if (q and name_low == q) else
+                        1 if (q and name_low.startswith(q)) else
+                        2 if (q and q in name_low) else 3
+                    )
+                    hits.append((
+                        rank, name_low, rel,
+                        {
+                            "path": rel,
+                            "name": name,
+                            "kind": sym.get("kind") or "symbol",
+                            "line": int(sym.get("line") or 1),
+                            "signature": sym.get("signature") or "",
+                        },
+                    ))
+                    if len(hits) >= 2000:
+                        break
+        hits.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in hits[:limit]]
 
     def project_grep(self, query, limit=60):
-        """Fast, secret-redacted project-wide literal text search."""
+        """Fast, binary-safe, secret-redacted project-wide literal text search."""
         q = (query or "").strip()
         if not q:
             return []
@@ -602,7 +611,10 @@ class App:
             try:
                 if full.stat().st_size > 250000:
                     continue
-                text = full.read_text(encoding="utf-8", errors="replace")
+                raw = full.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    continue
+                text = raw.decode("utf-8", errors="replace")
             except OSError:
                 continue
             for n, line in enumerate(text.splitlines(), 1):
@@ -658,7 +670,12 @@ class App:
         full = self.safe_path(rel)
         if not full.is_file():
             raise ValueError("File does not exist.")
-        text = full.read_text(encoding="utf-8", errors="replace")
+        raw = full.read_bytes()
+        if b"\x00" in raw[:4096]:
+            raise ValueError("Binary files cannot be refactored.")
+        if len(raw) > MAX_FILE_VIEW:
+            raise ValueError("File is too large to refactor (limit 1 MB).")
+        text = raw.decode("utf-8", errors="replace")
         rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(old_id) + r"(?![A-Za-z0-9_])")
         updated, count = rx.subn(new_id, text)
         if count == 0:
@@ -1116,6 +1133,12 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not rel:
                         raise ValueError("Missing path.")
                     return self.send_json(200, app.format_content(rel, body.get("content", "")))
+                if route == "/api/checkpoints/delete":
+                    tid = str(body.get("task_id") or "").strip()
+                    if not tid:
+                        raise ValueError("Missing task_id.")
+                    deleted = app.memory.clear_checkpoint(tid)
+                    return self.send_json(200, {"ok": True, "deleted": deleted, "task_id": tid})
                 if route == "/api/refactor/rename":
                     rel = body.get("path") or ""
                     if not rel:
