@@ -560,6 +560,130 @@ class App:
             "unified": redact("\n".join(diff_lines)[:120000]),
         }
 
+    def search_symbols(self, query, limit=40):
+        """Cross-file symbol search backed by CodeIndex."""
+        q = (query or "").strip().lower()
+        self.index.refresh()
+        hits = []
+        with self.index._lock:
+            for rel, entry in sorted(self.index.files.items()):
+                for sym in entry.get("symbols") or []:
+                    name = str(sym.get("name") or "")
+                    if not name:
+                        continue
+                    if q and q not in name.lower() and q not in rel.lower():
+                        continue
+                    hits.append({
+                        "path": rel,
+                        "name": name,
+                        "kind": sym.get("kind") or "symbol",
+                        "line": int(sym.get("line") or 1),
+                        "signature": sym.get("signature") or "",
+                    })
+                    if len(hits) >= limit:
+                        return hits
+        hits.sort(key=lambda h: (0 if q and h["name"].lower().startswith(q) else 1, h["name"].lower(), h["path"]))
+        return hits[:limit]
+
+    def project_grep(self, query, limit=60):
+        """Fast, secret-redacted project-wide literal text search."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_low = q.lower()
+        self.index.refresh()
+        hits = []
+        with self.index._lock:
+            rels = sorted(self.index.files.keys())
+        for rel in rels:
+            full = self.root / rel
+            if not full.is_file():
+                continue
+            try:
+                if full.stat().st_size > 250000:
+                    continue
+                text = full.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                if q_low in line.lower():
+                    hits.append({"path": rel, "line": n, "text": redact(line.strip()[:200])})
+                    if len(hits) >= limit:
+                        return hits
+        return hits
+
+    def file_history(self, rel, limit=15):
+        """Return real file change history via git log or .agent/backups fallback."""
+        target = self.safe_path(rel)
+        clean_rel = self.rel(target)
+        entries = []
+        try:
+            proc = subprocess.run(
+                ["git", "log", "-n", str(int(limit)), "--pretty=format:%h|%at|%s", "--", clean_rel],
+                cwd=str(self.root), capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                for line in proc.stdout.splitlines():
+                    parts = line.split("|", 2)
+                    if len(parts) == 3:
+                        entries.append({
+                            "source": "git", "ref": parts[0],
+                            "timestamp": int(parts[1]) if parts[1].isdigit() else 0,
+                            "summary": redact(parts[2])[:200],
+                        })
+        except Exception:
+            pass
+        if not entries:
+            bdir = self.root / ".agent" / "backups"
+            if bdir.is_dir():
+                for cand in sorted(bdir.glob("*/" + clean_rel), reverse=True)[:limit]:
+                    try:
+                        entries.append({
+                            "source": "backup", "ref": cand.parent.name,
+                            "timestamp": int(cand.stat().st_mtime),
+                            "summary": "Local backup snapshot (%d bytes)" % cand.stat().st_size,
+                        })
+                    except OSError:
+                        continue
+        return {"path": clean_rel, "entries": entries}
+
+    def refactor_rename(self, rel, old_name, new_name, apply_change=False):
+        """Safe whole-word identifier rename inside a validated project file."""
+        old_id = str(old_name or "").strip()
+        new_id = str(new_name or "").strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", old_id) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", new_id):
+            raise ValueError("Both old_name and new_name must be valid identifiers.")
+        if old_id == new_id:
+            raise ValueError("New name must differ from old name.")
+        full = self.safe_path(rel)
+        if not full.is_file():
+            raise ValueError("File does not exist.")
+        text = full.read_text(encoding="utf-8", errors="replace")
+        rx = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(old_id) + r"(?![A-Za-z0-9_])")
+        updated, count = rx.subn(new_id, text)
+        if count == 0:
+            return {"ok": True, "path": self.rel(full), "count": 0, "applied": False, "warning": ""}
+        warning = toolkit.check_syntax_content(full, updated)
+        if warning:
+            return {
+                "ok": False, "path": self.rel(full), "count": count, "applied": False,
+                "warning": warning, "diagnostics": self._parse_diagnostics(warning),
+            }
+        if apply_change:
+            ctx = toolkit.ToolContext(self.root, auto_approve=True)
+            toolkit._backup(ctx, full)
+            toolkit._atomic_write_text(full, updated)
+            self.index.invalidate()
+        diff_lines = list(difflib.unified_diff(
+            text.splitlines(), updated.splitlines(),
+            fromfile="a/" + self.rel(full), tofile="b/" + self.rel(full), lineterm="",
+        ))
+        return {
+            "ok": True, "path": self.rel(full), "count": count,
+            "applied": bool(apply_change), "warning": "",
+            "diff": redact("\n".join(diff_lines)[:20000]),
+        }
+
     def start_task(self, body):
         message = (body.get("message") or "").strip()
         if not message:
@@ -582,9 +706,10 @@ class App:
             if ctx_parts:
                 message = message + "\n\nAttached workspace files for reference:\n" + "\n\n".join(ctx_parts)
         settings = self.memory.settings
-        mode = body.get("mode") or settings.get("mode") or "solo"
-        if mode not in ("solo", "team"):
-            mode = "solo"
+        mode = body.get("mode") or settings.get("mode") or "auto"
+        if mode not in ("solo", "team", "auto"):
+            mode = "auto"
+        resume_task_id = str(body.get("resume_task_id") or "").strip() or None
         provider = body.get("provider") or settings.get("provider") or "auto"
         local_only = bool(body.get("local_only", settings.get("local_only", False)))
         try:
@@ -622,7 +747,8 @@ class App:
                     if self.tasks[old_id].status != "running":
                         self.tasks.pop(old_id, None)
         thread = threading.Thread(
-            target=self._run_task, args=(state, resolved, model, auto_approve, max_steps, max_repairs, local_only),
+            target=self._run_task,
+            args=(state, resolved, model, auto_approve, max_steps, max_repairs, local_only, resume_task_id),
             name="task-" + task_id, daemon=True,
         )
         thread.start()
@@ -638,7 +764,7 @@ class App:
         state.add("notice", message="Cancellation requested.")
         return {"ok": True, "task_id": task_id}
 
-    def _run_task(self, state, provider, model, auto_approve, max_steps, max_repairs, local_only=False):
+    def _run_task(self, state, provider, model, auto_approve, max_steps, max_repairs, local_only=False, resume_task_id=None):
         def approver(action, detail, destructive):
             if state.cancel_event.is_set():
                 return False
@@ -672,7 +798,7 @@ class App:
                 memory=self.memory, index=self.index, cancel_event=state.cancel_event,
                 base_url=ollama_url, local_only=local_only,
             )
-            report = orch.run(state.prompt)
+            report = orch.run(state.prompt, resume_task_id=resume_task_id)
             state.report = report
             state.status = "done"
         except Exception as exc:
@@ -844,6 +970,21 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     return self.send_json(200, app.git_status())
                 if route == "/api/workflows":
                     return self.send_json(200, {"workflows": app.workflows()})
+                if route == "/api/checkpoints":
+                    return self.send_json(200, {"checkpoints": app.memory.list_checkpoints(15)})
+                if route == "/api/symbols":
+                    q = (self.query().get("q") or [""])[0].strip()
+                    return self.send_json(200, {"symbols": app.search_symbols(q, limit=40)})
+                if route == "/api/grep":
+                    q = (self.query().get("q") or [""])[0].strip()
+                    if not q:
+                        raise ValueError("Missing query.")
+                    return self.send_json(200, {"hits": app.project_grep(q, limit=60)})
+                if route == "/api/history":
+                    rel = (self.query().get("path") or [""])[0].strip()
+                    if not rel:
+                        raise ValueError("Missing path.")
+                    return self.send_json(200, app.file_history(rel, limit=15))
                 if route == "/api/models":
                     provider = (self.query().get("provider") or ["auto"])[0]
                     local_only = bool(app.memory.settings.get("local_only", False))
@@ -975,6 +1116,24 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if not rel:
                         raise ValueError("Missing path.")
                     return self.send_json(200, app.format_content(rel, body.get("content", "")))
+                if route == "/api/refactor/rename":
+                    rel = body.get("path") or ""
+                    if not rel:
+                        raise ValueError("Missing path.")
+                    return self.send_json(200, app.refactor_rename(
+                        rel, body.get("old_name"), body.get("new_name"), apply_change=bool(body.get("apply")),
+                    ))
+                if route == "/api/ollama/recommend_model":
+                    host = str(body.get("host") or "").strip() or None
+                    allowed = app._require_allowed_ollama_host(host)
+                    complexity = str(body.get("complexity") or "moderate").strip().lower()
+                    hw = hardware.detect_hardware(app.root)
+                    installed = []
+                    try:
+                        installed = ollama_client.list_tags(allowed, timeout=5)
+                    except Exception:
+                        installed = []
+                    return self.send_json(200, hardware.select_best_model_for_task(complexity, installed, hw))
                 if route == "/api/terminal":
                     return self.send_json(200, app.run_terminal(body))
                 if route == "/api/memory":
@@ -1092,8 +1251,8 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     if "model" in body:
                         allowed["model"] = str(body["model"] or "")[:200]
                     if "mode" in body:
-                        if body["mode"] not in ("solo", "team"):
-                            raise ValueError("Mode must be solo or team.")
+                        if body["mode"] not in ("solo", "team", "auto"):
+                            raise ValueError("Mode must be solo, team, or auto.")
                         allowed["mode"] = body["mode"]
                     if "auto_approve" in body:
                         allowed["auto_approve"] = bool(body["auto_approve"])

@@ -20,7 +20,9 @@ from pathlib import Path
 
 import providers
 import tools as toolkit
-from agent_comm import MessageBus, analyze_task, parse_failure_context, replan_after_failure
+from agent_comm import (
+    MessageBus, analyze_task, choose_execution_mode, parse_failure_context, replan_after_failure,
+)
 from codebase import CodeIndex
 from engine import READ_ONLY_TOOL_NAMES, AgentLoop, Stats
 from memory import Memory
@@ -117,6 +119,18 @@ class Orchestrator:
                         item["note"] = str(note)[:200]
                     break
         self.emit("subtask_update", subtask_id=subtask_id, status=status, note=str(note)[:200])
+        tid = getattr(self, "_active_task_id", None)
+        if tid:
+            try:
+                self.memory.save_checkpoint(tid, {
+                    "task": getattr(self, "_active_task_text", ""),
+                    "mode": self.mode,
+                    "status": "running",
+                    "task_plan": task_plan,
+                    "changed": self._changed_files(),
+                })
+            except Exception:
+                pass
 
     def _relevant_context(self, task, max_chars=2400):
         try:
@@ -609,13 +623,36 @@ class Orchestrator:
         }
 
     # ---------- entry ----------
-    def run(self, task, mode=None):
+    def run(self, task, mode=None, resume_task_id=None):
         task_id = time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(3).hex()
-        if mode:
+        requested_mode = mode or self.mode
+        if requested_mode == "auto":
+            chosen, reason = choose_execution_mode(task, index=self.index)
+            self.mode = chosen
+            self.emit("notice", message="Adaptive routing: %s" % reason)
+        elif mode:
             self.mode = mode
+        if resume_task_id:
+            prev = self.memory.load_checkpoint(resume_task_id)
+            if prev and prev.get("task"):
+                done_ids = [
+                    s.get("id") for s in ((prev.get("task_plan") or {}).get("subtasks") or [])
+                    if s.get("status") == "completed"
+                ]
+                task = (
+                    "%s\n\n[Resumed from interrupted task %s. Previously completed subtasks: %s. "
+                    "Previously modified files: %s. Continue from where it stopped without redoing completed work.]"
+                    % (
+                        task, resume_task_id,
+                        ", ".join(done_ids) or "none",
+                        ", ".join(prev.get("changed") or []) or "none",
+                    )
+                )
+        self._active_task_id = task_id
+        self._active_task_text = task
         self.cancel_event.clear()
         self.emit("task_start", task_id=task_id, task=task, mode=self.mode,
-                  provider=self.provider, model=self.model,
+                  requested_mode=requested_mode, provider=self.provider, model=self.model,
                   execution=self.execution, local_only=self.local_only)
         with self.tool_ctx._lock:
             self.tool_ctx.changed.clear()
@@ -632,7 +669,20 @@ class Orchestrator:
             report = self._report(task, total, logs, "failed", "Orchestrator error: %s" % exc, None)
         report["task_id"] = task_id
         report["mode"] = self.mode
+        report["requested_mode"] = requested_mode
         report["task"] = task
+        try:
+            if report.get("status") == "completed":
+                self.memory.clear_checkpoint(task_id)
+            else:
+                self.memory.save_checkpoint(task_id, {
+                    "task": task, "mode": self.mode, "status": report.get("status"),
+                    "task_plan": report.get("task_plan") or {},
+                    "changed": report.get("changed") or [],
+                    "summary": report.get("summary") or "",
+                })
+        except Exception:
+            pass
         try:
             self.memory.add_task(
                 task_id, task, report["status"], report["summary"],

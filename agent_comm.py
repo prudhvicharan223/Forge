@@ -367,6 +367,21 @@ def _build_subtasks(task, complexity, active_domains, stages, mode="team"):
     return subtasks
 
 
+def choose_execution_mode(task, index=None):
+    """Adaptively choose 'solo' or 'team' execution based on task complexity.
+
+    Returns (mode, reason). Keeps simple/focused tasks lean on 'solo' and
+    deploys specialist 'team' mode only when multi-domain work warrants it.
+    """
+    plan = analyze_task(task, index=index, mode="team")
+    if plan.get("complexity") == "complex" or len(plan.get("specialists") or []) >= 2:
+        domains = ", ".join(plan.get("domains") or []) or "multi-domain"
+        return "team", "Multi-domain task detected (%s) — deploying specialist team." % domains
+    if len(plan.get("domains") or []) == 1 and len((task or "").split()) >= 28:
+        return "team", "Substantial single-domain task — deploying architect + review pipeline."
+    return "solo", "Focused task (%s complexity) — running lean solo execution." % plan.get("complexity", "simple")
+
+
 def replan_after_failure(task_plan, failed_subtask_id, error_summary="", attempt=1):
     """Append a targeted repair subtask when execution or verification fails."""
     plan = dict(task_plan or {})

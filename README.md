@@ -121,6 +121,13 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
   3. **Verification & Debugger** run syntax checks and tests, replanning (`replan_after_failure`) on failures.
   4. **Code Reviewer**, **Security**, and **Optimizer** review the changes in parallel.
 
+## v1.4.0 Highlights
+
+- **Adaptive `auto` execution routing**: `choose_execution_mode()` automatically selects `solo` for focused tasks and `team` for multi-domain tasks (`mode: "auto"` in UI, `Orchestrator`, and `/api/settings`).
+- **Persistent task checkpoints & resume**: Atomic, secret-redacted checkpoints in `.agent/checkpoints/` survive interruptions and can be resumed via `GET /api/checkpoints` and `resume_task_id`.
+- **Hardware-aware model selection**: `select_best_model_for_task()` / `POST /api/ollama/recommend_model` picks compact models for simple tasks and balanced models for complex tasks without assuming Intel integrated GPU acceleration.
+- **Code Studio cross-file tools**: Symbol search (`GET /api/symbols`), secret-redacted project grep (`GET /api/grep`), file change history (`GET /api/history`), and preview-first safe identifier rename (`POST /api/refactor/rename`).
+
 ## v1.3.0 Highlights
 
 - **Strict Local-only privacy**: Classifies Ollama hosts as `localhost`, `private_lan`, or `public`, and blocks **both** cloud providers and public remote Ollama endpoints across `providers.py` and **every** `/api/ollama/*` route in `server.py`.
