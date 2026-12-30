@@ -103,6 +103,12 @@ ROLE_PROMPTS = {
         "You are the Database Engineer agent. Design safe, normalized schemas, parameterized queries, "
         "indexes, and migrations. Never concatenate untrusted input into SQL. Keep changes minimal and documented."
     ),
+    "devops": (
+        "You are the DevOps Engineer agent. Handle Dockerfiles, container config, CI/CD pipelines, "
+        "deployment configuration, and infrastructure-as-code. Keep secrets out of files and logs, "
+        "prefer pinned minimal images, and never invent credentials or endpoints. Only touch "
+        "devops/infra files unless a tiny integration fix is essential."
+    ),
     "debugger": (
         "You are the Debugger agent. Find the true root cause of the failure, not a symptom or workaround. "
         "Read the diagnostic brief, stack trace, relevant code, and dependency neighbors; state the root cause "
@@ -311,7 +317,8 @@ class AgentLoop:
 
     def __init__(self, ctx, provider, model, role="developer", max_steps=25, max_tokens=4096,
                  on_event=None, stream=True, use_cache=False, extra_system="", tool_names=None,
-                 label=None, cancel_event=None, provider_options=None, base_url=None, local_only=False):
+                 label=None, cancel_event=None, provider_options=None, base_url=None, local_only=False,
+                 fallback_chain=None):
         self.ctx = ctx
         self.provider = provider
         self.model = model
@@ -399,19 +406,47 @@ class AgentLoop:
             if delta and not self._is_cancelled():
                 self.emit("text", text=delta)
 
-        reply = providers.complete(
-            self.provider, model=self.model, messages=self._request_messages(),
-            tools=self.available_tools, system=self.system_prompt(),
-            max_tokens=self.max_tokens, on_text=on_text if self.stream else None,
-            use_cache=self.use_cache and not self.available_tools,
-            base_url=self.base_url,
-            provider_options=self.provider_options or None,
-            cancel_event=self.cancel_event,
-            local_only=self.local_only,
-        )
-        elapsed_ms = (time.time() - started) * 1000
-        self.stats.add_usage(reply.get("usage", {}), elapsed_ms)
-        return reply
+        routes = [{
+            "provider": self.provider, "model": self.model, "base_url": self.base_url,
+        }] + list(getattr(self, "fallback_chain", []) or [])
+        last_error = None
+        for idx, route in enumerate(routes):
+            try:
+                reply = providers.complete(
+                    route.get("provider") or self.provider,
+                    model=route.get("model") or self.model,
+                    messages=self._request_messages(),
+                    tools=self.available_tools, system=self.system_prompt(),
+                    max_tokens=self.max_tokens, on_text=on_text if self.stream else None,
+                    use_cache=self.use_cache and not self.available_tools,
+                    base_url=route.get("base_url") or (self.base_url if route.get("provider") == "ollama" else None),
+                    provider_options=self.provider_options or None,
+                    cancel_event=self.cancel_event,
+                    local_only=self.local_only,
+                )
+            except providers.ProviderError as exc:
+                last_error = exc
+                if idx + 1 >= len(routes) or self._is_cancelled():
+                    raise
+                self.emit(
+                    "notice",
+                    message="Model route %s/%s failed (%s); trying fallback %s/%s." % (
+                        route.get("provider"), route.get("model") or self.model, exc,
+                        routes[idx + 1].get("provider"), routes[idx + 1].get("model") or self.model,
+                    ),
+                )
+                continue
+            self.used_provider = route.get("provider") or self.provider
+            self.used_model = route.get("model") or self.model
+            elapsed_ms = (time.time() - started) * 1000
+            self.stats.add_usage(reply.get("usage", {}), elapsed_ms)
+            if idx > 0:
+                reply = dict(reply)
+                reply["model_route"] = {"provider": self.used_provider, "model": self.used_model, "fallback_index": idx}
+            return reply
+        if last_error is not None:
+            raise last_error
+        raise providers.ProviderError("No model route configured.")
 
     def _read_dedup_check(self, args):
         """Return a short notice when an identical unchanged file read was already done."""
@@ -463,6 +498,10 @@ class AgentLoop:
                         "output": "Error: cancelled by user.", "is_error": True}
             name = call.get("name", "")
             args = call.get("input", {}) or {}
+            try:
+                toolkit.set_current_agent(self.ctx, self._reservation_owner)
+            except Exception:
+                pass
             self.emit("tool_start", tool=name, args=args)
             start = time.time()
             deduped = None
@@ -504,10 +543,27 @@ class AgentLoop:
                 pass
         return 140_000
 
-    def run(self, task, context_block=""):
+    def run(self, task, context_block=None):
+        try:
+            toolkit.set_current_agent(self.ctx, getattr(self, "_reservation_owner", self.label))
+        except Exception:
+            pass
+        try:
+            return self._run_loop_body(task, context_block=context_block)
+        finally:
+            try:
+                toolkit.release_file_reservations(
+                    self.ctx, getattr(self, "_reservation_owner", self.label)
+                )
+            except Exception:
+                pass
+
+    def _run_loop_body(self, task, context_block=None):
         self._task_query = task or ""
         self.messages.append({"role": "user", "content": task})
-        self.context_block = context_block or self._build_context(task)
+        # Backward compatible: None or "" means retrieve automatically;
+        # a non-empty string is caller-supplied context.
+        self.context_block = context_block if context_block else self._build_context(task)
         consecutive_failures = 0
         stopped_reason = "done"
 

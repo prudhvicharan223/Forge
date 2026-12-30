@@ -12,6 +12,7 @@
     { key: "frontend", label: "Frontend", desc: "Builds UI markup, styling, interactions, and accessibility." },
     { key: "backend", label: "Backend", desc: "Implements APIs, services, concurrency, and business logic." },
     { key: "database", label: "Database", desc: "Designs schemas, migrations, indexing, and query safety." },
+    { key: "devops", label: "DevOps", desc: "Handles Docker, CI/CD, deployment config, and infrastructure files." },
     { key: "debugger", label: "Debugger", desc: "Diagnoses failures and executes root-cause repair loops." },
     { key: "tester", label: "Tester", desc: "Runs checks, unit tests, and regression verification." },
     { key: "reviewer", label: "Reviewer", desc: "Audits correctness, edge cases, and maintainability." },
@@ -220,7 +221,7 @@
     if (name === "pipeline") renderPipeline();
     if (name === "code" && !state.files.length) refreshFiles();
     if (name === "models") refreshModelsCenter();
-    if (name === "intel") { refreshIndex(); refreshMemory(); }
+    if (name === "intel") { refreshIndex(); refreshMemory(); refreshGraph(); refreshFailures(); }
     if (name === "settings") refreshRuntimeMeta();
   }
 
@@ -268,7 +269,7 @@
     $("stopBtn").hidden = !flag;
     $("railStatusDot").className = "status-dot" + (flag ? " running" : "");
     var badge = $("navAgentBadge");
-    if (badge) badge.className = "nav-badge" + (flag ? " live" : "");
+    if (badge) { badge.className = "nav-badge" + (flag ? " live" : ""); badge.textContent = String(CORE_AGENTS.length); }
     if (flag) {
       state.taskStartTs = Date.now();
       if (state.elapsedTimer) clearInterval(state.elapsedTimer);
@@ -654,6 +655,33 @@
         if (ev.diagnosis && ev.diagnosis.brief) vc.appendChild(el("pre", "mono", ev.diagnosis.brief));
         (ev.issues || []).forEach(function (iss) { vc.appendChild(el("pre", "mono", iss)); });
         appendFeed(vc);
+        break;
+      case "model_route":
+        appendFeed(el("div", "system-note", "· route " + agent + ": " + (ev.provider || "") + "/" + (ev.model || "") + (ev.complexity ? " (" + ev.complexity + ")" : "")));
+        break;
+      case "execution_start":
+        state.activeOp = "Executing: " + (ev.command || ev.kind || "command");
+        renderRail();
+        break;
+      case "execution_result":
+        var er = ev.result || {};
+        appendFeed(el("div", "system-note", "· execution " + (er.kind || "") + " " + (er.status || "") + (er.duration_ms ? " · " + Math.round(er.duration_ms) + "ms" : "")));
+        break;
+      case "static_review":
+        var srFindings = ev.findings || [];
+        state.lastFindings = srFindings;
+        if (srFindings.length) appendFeed(el("div", "system-note", "· static review: " + srFindings.length + " finding(s)"));
+        break;
+      case "supervisor":
+        var sup = ev.supervisor || {};
+        appendFeed(el("div", "system-note", "· supervisor: " + (sup.status || "") + ((sup.reasons || []).length ? " — " + sup.reasons.join("; ") : "")));
+        break;
+      case "repair_plan":
+        if (ev.plan && ev.plan.strategy) appendFeed(el("div", "system-note", "· repair plan: " + ev.plan.strategy));
+        break;
+      case "rollback":
+        var rb = ev.rollback || {};
+        appendFeed(el("div", "system-note", "· rollback of ineffective repair: " + (rb.passed ? "done" : "failed")));
         break;
       case "plan":
         if (ev.task_plan) {
@@ -1372,18 +1400,155 @@
   }
 
   // ---------- Intelligence (Search, Architecture, Memory) ----------
+  function severityChip(sev) {
+    var cls = sev === "critical" || sev === "high" ? "err" : sev === "medium" ? "warn" : sev === "low" ? "info" : "ok";
+    return el("span", "chip " + cls, sev || "info");
+  }
+
   function refreshIndex() {
     api("/api/index").then(function (data) {
       var box = $("archSummary");
       box.innerHTML = "";
+      var profile = data.profile || {};
       var arch = data.architecture || {};
-      var row = el("div", "item-row");
-      row.appendChild(el("div", "item-path", (arch.files_count || 0) + " files indexed"));
-      if (arch.summary) row.appendChild(el("div", "item-meta", arch.summary));
-      box.appendChild(row);
-      (arch.cycles || []).forEach(function (c) {
-        box.appendChild(el("div", "item-row", "Cycle: " + (Array.isArray(c) ? c.join(" → ") : String(c))));
+      function addRow(title, meta, path) {
+        var row = el("div", "item-row" + (path ? " clickable" : ""));
+        row.appendChild(el("div", "item-path", title));
+        if (meta) row.appendChild(el("div", "item-meta", meta));
+        if (path) row.addEventListener("click", function () { openFile(path); });
+        box.appendChild(row);
+        return row;
+      }
+      var langs = profile.languages || {};
+      var langText = Object.keys(langs).map(function (k) { return k + ":" + langs[k]; }).join(", ");
+      addRow((profile.files || arch.files || 0) + " files indexed · " + (profile.project_type || "project"),
+             data.summary || langText);
+      if (langText) addRow("Languages", langText);
+      if ((profile.frameworks || []).length) addRow("Frameworks", profile.frameworks.join(", "));
+      (profile.entry_points || []).forEach(function (ep) { addRow("Entry point: " + ep, "", ep); });
+      (profile.execution_flow || []).forEach(function (f) {
+        addRow("Flow: " + f.entry, "imports: " + ((f.imports || []).join(", ") || "—"), f.entry);
       });
+      (profile.hubs || arch.hubs || []).forEach(function (h) {
+        if (Array.isArray(h)) addRow(h[0], h[1] + " dependent(s)", h[0]);
+        else addRow(h.file, (h.dependents || 0) + " dependent(s)", h.file);
+      });
+      addRow("Tests", (profile.test_count || 0) + " test file(s) detected");
+      (profile.problems || []).forEach(function (pr) {
+        addRow(pr.kind + " (" + (pr.severity || "") + ")", pr.detail, (pr.files || [])[0] || "");
+      });
+      ((profile.cycles || arch.cycles) || []).forEach(function (c) {
+        addRow("Cycle", Array.isArray(c) ? c.join(" → ") : String(c));
+      });
+      if (!box.children.length) addRow("No architecture data yet", "Open a project with source files.");
+    }).catch(function () {});
+  }
+
+  function refreshGraph() {
+    var box = $("graphResults");
+    if (!box) return;
+    box.innerHTML = "";
+    api("/api/graph?limit=180").then(function (data) {
+      var graph = data.graph || {};
+      var nodes = graph.nodes || [];
+      var edges = graph.edges || [];
+      var head = el("div", "item-row");
+      head.appendChild(el("div", "item-path", nodes.length + " node(s) · " + edges.length + " edge(s)"));
+      head.appendChild(el("div", "item-meta", "Top hubs by dependents; click a file to open it."));
+      box.appendChild(head);
+      nodes.slice(0, 14).forEach(function (n) {
+        var row = el("div", "item-row clickable");
+        var h = el("div", "item-row-head");
+        h.appendChild(el("span", "item-path", n.id));
+        h.appendChild(el("span", "chip info", n.lang || n.kind || ""));
+        row.appendChild(h);
+        var syms = (n.symbols || []).map(function (s) { return s.name; }).slice(0, 5).join(", ");
+        row.appendChild(el("div", "item-meta", (n.dependents || 0) + " dependent(s)" + (syms ? " · " + syms : "")));
+        row.addEventListener("click", function () { openFile(n.id); });
+        box.appendChild(row);
+      });
+    }).catch(function () {});
+  }
+
+  function renderFindings(box, findings) {
+    box.innerHTML = "";
+    if (!findings || !findings.length) {
+      box.appendChild(el("div", "item-row", "No deterministic issues found."));
+      return;
+    }
+    findings.slice(0, 20).forEach(function (f) {
+      var row = el("div", "item-row clickable");
+      var h = el("div", "item-row-head");
+      h.appendChild(el("span", "item-path", (f.file || "") + ":" + (f.line || 1)));
+      h.appendChild(severityChip(f.severity));
+      row.appendChild(h);
+      row.appendChild(el("div", "item-meta", "[" + (f.category || "") + "] " + (f.message || "")));
+      if (f.suggestion) row.appendChild(el("div", "item-meta", "Fix: " + f.suggestion));
+      row.addEventListener("click", function () { if (f.file) openFile(f.file); });
+      box.appendChild(row);
+    });
+  }
+
+  function refreshReview() {
+    var box = $("reviewResults");
+    if (!box) return;
+    box.innerHTML = "";
+    box.appendChild(el("div", "item-row", "Running deterministic static review on changed files…"));
+    api("/api/review", { method: "POST", body: {} }).then(function (data) {
+      state.lastFindings = data.findings || [];
+      renderFindings(box, data.findings || []);
+    }).catch(function (err) {
+      box.innerHTML = "";
+      box.appendChild(el("div", "item-row", "Review failed: " + err.message));
+    });
+  }
+
+  function runVerifyNow() {
+    var box = $("execResults");
+    if (!box) return;
+    box.innerHTML = "";
+    box.appendChild(el("div", "item-row", "Running compile + targeted tests + build detection…"));
+    api("/api/execute", { method: "POST", body: { action: "verify" } }).then(function (data) {
+      box.innerHTML = "";
+      var sup = data.supervisor || {};
+      var head = el("div", "item-row");
+      head.appendChild(el("div", "item-path", "Supervisor: " + (sup.status || (data.ok ? "pass" : "fail"))));
+      head.appendChild(el("div", "item-meta", ((sup.reasons || []).join("; ") || (data.ok ? "Verification passed." : "Verification failed."))));
+      box.appendChild(head);
+      (data.steps || []).forEach(function (s) {
+        var row = el("div", "item-row");
+        var h = el("div", "item-row-head");
+        h.appendChild(el("span", "item-path", s.kind || "step"));
+        h.appendChild(el("span", "chip " + (s.status === "passed" ? "ok" : s.status === "skipped" ? "info" : "err"), s.status || ""));
+        row.appendChild(h);
+        if (s.command) row.appendChild(el("div", "item-meta", s.command));
+        box.appendChild(row);
+      });
+      var rb = $("reviewResults");
+      if (rb) renderFindings(rb, data.findings || []);
+    }).catch(function (err) {
+      box.innerHTML = "";
+      box.appendChild(el("div", "item-row", "Verification failed to start: " + err.message));
+    });
+  }
+
+  function refreshFailures() {
+    var box = $("failureList");
+    if (!box) return;
+    box.innerHTML = "";
+    api("/api/failures").then(function (data) {
+      var any = false;
+      [["Decisions", data.decisions], ["Known bugs", data.bugs], ["Failed approaches", data.failures]].forEach(function (pair) {
+        var entries = pair[1] || {};
+        Object.keys(entries).forEach(function (k) {
+          any = true;
+          var row = el("div", "item-row");
+          row.appendChild(el("div", "item-path", pair[0] + ": " + k));
+          row.appendChild(el("div", "item-meta", String(entries[k]).slice(0, 400)));
+          box.appendChild(row);
+        });
+      });
+      if (!any) box.appendChild(el("div", "item-row", "No decisions, bugs, or failed approaches recorded yet."));
     }).catch(function () {});
   }
 
@@ -1410,21 +1575,37 @@
     api("/api/memory").then(function (data) {
       var box = $("memoryList");
       box.innerHTML = "";
-      var notes = data.notes || {};
-      Object.keys(notes).forEach(function (k) {
-        var row = el("div", "item-row");
-        var h = el("div", "item-row-head");
-        h.appendChild(el("span", "item-path", k));
-        var del = el("button", "danger small", "Delete");
-        del.type = "button";
-        del.addEventListener("click", function () {
-          api("/api/memory", { method: "POST", body: { action: "delete", key: k } }).then(refreshMemory);
+      function renderBucket(title, entries, bucket) {
+        entries = entries || {};
+        var keys = Object.keys(entries);
+        if (!keys.length) return;
+        var head = el("div", "item-row");
+        head.appendChild(el("div", "item-path", title));
+        box.appendChild(head);
+        keys.forEach(function (k) {
+          var row = el("div", "item-row");
+          var h = el("div", "item-row-head");
+          h.appendChild(el("span", "item-path", k));
+          var del = el("button", "danger small", "Delete");
+          del.type = "button";
+          del.addEventListener("click", function () {
+            var body = { action: "delete", key: k };
+            if (bucket) body.bucket = bucket;
+            api("/api/memory", { method: "POST", body: body }).then(function () { refreshMemory(); refreshFailures(); });
+          });
+          h.appendChild(del);
+          row.appendChild(h);
+          row.appendChild(el("div", "item-meta", String(entries[k]).slice(0, 600)));
+          box.appendChild(row);
         });
-        h.appendChild(del);
-        row.appendChild(h);
-        row.appendChild(el("div", "item-meta", String(notes[k])));
-        box.appendChild(row);
-      });
+      }
+      renderBucket("Notes", data.notes, "");
+      renderBucket("Architecture", data.architecture, "architecture");
+      renderBucket("Preferences", data.preferences, "preferences");
+      renderBucket("Decisions", data.decisions, "decisions");
+      renderBucket("Known bugs", data.bugs, "bugs");
+      renderBucket("Failed approaches", data.failures, "failures");
+      if (!box.children.length) box.appendChild(el("div", "item-row", "No memory saved yet."));
     }).catch(function () {});
   }
 
@@ -1526,6 +1707,7 @@
     CORE_AGENTS.forEach(function (a) {
       state.agents[a.key] = { status: "pending", startTs: 0, endTs: 0, ms: 0, tokens: 0, ok: null, reason: "" };
     });
+    if ($("navAgentBadge")) $("navAgentBadge").textContent = String(CORE_AGENTS.length);
 
     api("/api/state").then(function (data) {
       state.info = data;
@@ -1533,7 +1715,7 @@
       $("rootPath").textContent = data.root_path;
       $("crumbRoot").textContent = data.root;
       $("termCwd").textContent = data.root_path;
-      $("brandVersion").textContent = "v" + (data.version || "1.4.1");
+      $("brandVersion").textContent = "v" + (data.version || "1.5.0");
       $("footerTools").textContent = (data.tool_count || 0) + " tools";
       var scope = data.ollama_host_scope || "localhost";
       var scopeChip = $("endpointScopeChip");
@@ -1944,6 +2126,10 @@
     // Intelligence
     $("refreshIndexBtn").addEventListener("click", refreshIndex);
     $("refreshMemoryBtn").addEventListener("click", refreshMemory);
+    if ($("refreshGraphBtn")) $("refreshGraphBtn").addEventListener("click", refreshGraph);
+    if ($("runReviewBtn")) $("runReviewBtn").addEventListener("click", refreshReview);
+    if ($("runVerifyBtn")) $("runVerifyBtn").addEventListener("click", runVerifyNow);
+    if ($("refreshFailuresBtn")) $("refreshFailuresBtn").addEventListener("click", refreshFailures);
     $("searchForm").addEventListener("submit", function (ev) { ev.preventDefault(); runCodeSearch($("searchInput").value); });
     $("memoryForm").addEventListener("submit", function (ev) {
       ev.preventDefault();

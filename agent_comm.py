@@ -19,6 +19,7 @@ SPECIALIST_ROLES = (
     "frontend",
     "backend",
     "database",
+    "devops",
     "debugger",
     "security",
     "optimizer",
@@ -48,6 +49,11 @@ DOMAIN_KEYWORDS = {
         "unit test", "integration test", "e2e", "pytest", "unittest", "jest",
         "vitest", "playwright", "cypress", "test suite", "coverage", "tests for",
         "write tests", "add tests", "generate tests", "full test",
+    },
+    "devops": {
+        "docker", "dockerfile", "kubernetes", "k8s", "ci/cd", "github actions",
+        "gitlab ci", "pipeline", "deployment", "deploy", "terraform", "ansible",
+        "nginx", "helm", "release engineering", "container", "containers",
     },
 }
 
@@ -406,6 +412,89 @@ def replan_after_failure(task_plan, failed_subtask_id, error_summary="", attempt
     return plan
 
 
+def _index_domain_hints(task, index):
+    """Infer weak domain hints from the files most relevant to the task text."""
+    hints = {}
+    relevant = []
+    if index is None or not str(task or "").strip():
+        return hints, relevant
+    try:
+        scored = index.score_files(task, limit=5)
+    except Exception:
+        return hints, relevant
+    try:
+        files = dict(index.files)
+    except Exception:
+        files = {}
+    for rel, _score, _matched in scored:
+        relevant.append(rel)
+        entry = files.get(rel) or {}
+        low = rel.lower()
+        lang = entry.get("lang")
+        if lang == "sql" or low.endswith(".sql"):
+            hints["database"] = hints.get("database", 0) + 1
+        markers = (
+            ("frontend", ("component", "/ui/", "page.", ".tsx", ".jsx", ".css", ".html")),
+            ("backend", ("api", "server", "route", "backend", "controller", "service")),
+            ("database", ("schema", "migration", "model", "db.")),
+            ("devops", ("docker", "kubernetes", "k8s", ".github/workflows", "terraform", "deploy")),
+        )
+        for domain, needles in markers:
+            if any(needle in low for needle in needles):
+                hints[domain] = hints.get(domain, 0) + 1
+    return hints, relevant
+
+
+def _task_requirements(task, domain_scores, active_domains, complexity, specialists, relevant_files):
+    """Turn a free-form request into explicit requirements, risks, and gaps."""
+    text_low = (task or "").lower()
+    mentioned = extract_mentioned_files(task or "")
+    risks = []
+    if "database" in active_domains:
+        risks.append("Schema/data changes can break existing rows and downstream queries; prefer additive, reversible migrations.")
+    if "backend" in active_domains and any(w in text_low for w in ("auth", "jwt", "token", "password", "permission")):
+        risks.append("Authentication/authorization changes require security review and negative-path tests.")
+    if "backend" in active_domains:
+        risks.append("API contract changes can break frontend and external clients.")
+    if "frontend" in active_domains:
+        risks.append("UI changes need responsive and accessibility checks beyond syntax validation.")
+    if "devops" in active_domains:
+        risks.append("Deployment/CI changes can affect production credentials and release safety; keep secrets out of files and logs.")
+    if any(w in text_low for w in ("delete", "drop table", "remove all", "migrate", "migration", "rename")):
+        risks.append("Potentially destructive or compatibility-sensitive operation; use backups and verify rollback paths.")
+    if "testing" in active_domains:
+        risks.append("Tests must exercise production behavior, not merely mirror the implementation.")
+    verification = ["Compile or syntax-check every changed file."]
+    verification.append("Run affected tests first, then the full detected regression suite.")
+    if any(d in active_domains for d in ("backend", "database", "devops")):
+        verification.append("Run deterministic static review for security, correctness, and dependency risks.")
+    if "frontend" in active_domains:
+        verification.append("Check responsive markup and keyboard-accessible controls.")
+    questions = []
+    words = text_low.split()
+    if len(words) <= 2:
+        questions.append("What outcome should the completed change produce?")
+    if not mentioned and not relevant_files and len(words) < 8:
+        questions.append("Which module or files should be changed?")
+    if any(p in text_low for p in ("build an app", "build a website", "make an app", "create an app")) and not active_domains:
+        questions.append("What kind of application, platform, and core user flow are required?")
+    return {
+        "summary": (task or "").strip()[:300],
+        "domains": list(active_domains),
+        "domain_scores": dict(domain_scores),
+        "mentioned_files": mentioned,
+        "relevant_files": list(relevant_files or [])[:8],
+        "word_count": len(words),
+        "complexity": complexity,
+        "specialists": list(specialists or []),
+        "risks": risks,
+        "verification": verification,
+        "clarification_needed": bool(questions),
+        "clarification_questions": questions,
+        "assumption_policy": "If details are missing, state explicit assumptions and inspect the repository instead of inventing APIs or files.",
+    }
+
+
 def analyze_task(task, index=None, mode="team"):
     """Classify task complexity and produce a dependency-aware specialist schedule.
 
@@ -429,26 +518,37 @@ def analyze_task(task, index=None, mode="team"):
         if score > 0:
             domain_scores[domain] = score
 
+    index_hints, relevant_files = _index_domain_hints(task, index)
+    for domain, hint in index_hints.items():
+        # Repository evidence can activate a domain, but text evidence remains stronger.
+        domain_scores[domain] = domain_scores.get(domain, 0) + (1 if hint else 0)
+
     active_domains = [
         d for d, s in sorted(domain_scores.items(), key=lambda item: -item[1])
         if s >= 1
     ]
 
-    build_domains = [d for d in ("database", "backend", "frontend") if d in domain_scores]
+    build_domains = [d for d in ("database", "backend", "frontend", "devops") if d in domain_scores]
     wants_multi_agent = (
         len(build_domains) >= 2
         or ("testing" in domain_scores and len(build_domains) >= 1 and word_count >= 12)
         or (word_count >= 25 and any(s >= 2 for s in domain_scores.values()))
+        or ("devops" in domain_scores and len(build_domains) >= 1 and word_count >= 14)
     )
 
     if not wants_multi_agent:
         complexity = "moderate" if (word_count >= 18 or len(active_domains) >= 1) else "simple"
+        requirements = _task_requirements(
+            task, domain_scores, active_domains, complexity, [], relevant_files
+        )
         return {
             "complexity": complexity,
             "domains": active_domains,
             "specialists": [],
             "stages": [],
             "reviews": ["reviewer", "security", "optimizer"],
+            "requirements": requirements,
+            "relevant_files": relevant_files[:8],
             "subtasks": _build_subtasks(task, complexity, active_domains, [], mode=mode),
             "replanned": 0,
         }
@@ -462,17 +562,25 @@ def analyze_task(task, index=None, mode="team"):
     if stage2:
         stages.append(stage2)
         specialists.extend(stage2)
+    if "devops" in domain_scores:
+        stages.append(["devops"])
+        specialists.append("devops")
     if "testing" in domain_scores:
         stages.append(["tester"])
         specialists.append("tester")
 
     complexity = "complex" if len(specialists) >= 2 else "moderate"
+    requirements = _task_requirements(
+        task, domain_scores, active_domains, complexity, specialists, relevant_files
+    )
     return {
         "complexity": complexity,
         "domains": active_domains,
         "specialists": specialists,
         "stages": stages,
         "reviews": ["reviewer", "security", "optimizer"],
+        "requirements": requirements,
+        "relevant_files": relevant_files[:8],
         "subtasks": _build_subtasks(task, complexity, active_domains, stages, mode=mode),
         "replanned": 0,
     }

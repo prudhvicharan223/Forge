@@ -19,6 +19,12 @@ Serves the single-page UI in web/ and a JSON API:
   GET  /api/task?id=&since=  task events and report
   POST /api/approve          allow or deny a pending tool action
   POST /api/terminal         run a shell command typed by the user
+  GET  /api/architecture     deep architecture profile (languages/frameworks/entry points/problems)
+  GET  /api/graph            knowledge graph nodes/edges for visualization
+  GET|POST /api/review       deterministic static review findings
+  POST /api/execute          bounded execution: command/tests/targeted/build/smoke/verify
+  POST /api/model/route      intelligent model routing decision (no model call)
+  GET  /api/failures         recorded failures, bugs, decisions, and execution failure history
 
 Binds to 127.0.0.1 by default. API keys stay in environment variables and are
 never sent to the browser. Enforces Origin/Host CSRF guards and security headers.
@@ -46,8 +52,11 @@ import providers
 import tools as toolkit
 import version
 from codebase import CodeIndex
-from memory import Memory, redact
+from execution_engine import ExecutionEngine
+from memory import Memory, redact, redact_deep
+from model_router import route_model
 from orchestrator import Orchestrator
+from review_engine import review_changes, summarize_findings
 
 
 def web_dir():
@@ -195,6 +204,12 @@ class App:
         self.lock = threading.Lock()
         self.models_cache = {}
         self._models_lock = threading.Lock()
+        self.tool_ctx = toolkit.ToolContext(
+            self.root, auto_approve=True, index=self.index, memory=self.memory,
+        )
+        self.execution_engine = ExecutionEngine(
+            self.root, ctx=self.tool_ctx, memory=self.memory, index=self.index,
+        )
 
     # ---------- helpers ----------
     def safe_path(self, rel):
@@ -482,7 +497,176 @@ class App:
         return {
             "summary": self.index.summary(),
             "architecture": arch,
+            "profile": self.index.architecture_profile(),
             "files": self.index.index()[:200],
+        }
+
+    # ---------- v1.5 intelligence / execution / routing ----------
+    def search_results(self, query, limit=10):
+        """Structured search results for the web UI ({path, score, summary})."""
+        results = []
+        for rel, score, matched in self.index.score_files(query, limit=limit):
+            entry = (self.index.files or {}).get(rel) or {}
+            symbols = [
+                s.get("name") for s in (entry.get("symbols") or [])
+                if s.get("kind") in ("class", "def") and s.get("name")
+            ]
+            doc_lines = str(entry.get("doc") or "").strip().splitlines()
+            summary = doc_lines[0][:160] if doc_lines else (
+                "Symbols: " + ", ".join(symbols[:6]) if symbols else ""
+            )
+            results.append({
+                "path": rel, "score": round(float(score), 2), "matched": list(matched)[:8],
+                "summary": summary, "lang": entry.get("lang", ""), "lines": entry.get("lines", 0),
+            })
+        return results
+
+    def architecture_overview(self):
+        return {
+            "profile": self.index.architecture_profile(),
+            "summary": self.index.summary(),
+            "architecture": self.index.architecture_summary(),
+        }
+
+    def knowledge_graph_data(self, limit=180):
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = 180
+        limit = max(20, min(300, limit))
+        return self.index.knowledge_graph(max_nodes=limit)
+
+    def changed_paths_from_git(self):
+        paths = []
+        try:
+            for item in self.git_status().get("files") or []:
+                rel = item.get("path")
+                if rel and (self.root / rel).is_file() and rel not in paths:
+                    paths.append(rel)
+        except Exception:
+            pass
+        return paths
+
+    def _clean_paths(self, paths):
+        out = []
+        for raw in paths or []:
+            try:
+                full = self.safe_path(str(raw))
+            except Exception:
+                continue
+            if full.is_file():
+                rel = self.rel(full)
+                if rel not in out:
+                    out.append(rel)
+        return out
+
+    def static_review(self, paths=None):
+        rels = self._clean_paths(paths) if paths else self.changed_paths_from_git()
+        if not rels:
+            return {"findings": [], "summary": summarize_findings([]), "files": [],
+                    "note": "No changed or existing files to review."}
+        findings = review_changes(self.root, rels, index=self.index)
+        return {"findings": findings, "summary": summarize_findings(findings), "files": rels}
+
+    def _manual_engine(self, confirm=False):
+        ctx = toolkit.ToolContext(
+            self.root, approver=(lambda action, detail, destructive: bool(confirm)),
+            auto_approve=True, index=self.index, memory=self.memory,
+        )
+        return ExecutionEngine(self.root, ctx=ctx, memory=self.memory, index=self.index)
+
+    def run_execution(self, body):
+        action = str(body.get("action") or "tests").strip().lower()
+        confirm = bool(body.get("confirm"))
+        try:
+            timeout = max(1, min(600, int(body.get("timeout") or 180)))
+        except (TypeError, ValueError):
+            timeout = 180
+        engine = self._manual_engine(confirm=confirm)
+        paths = body.get("paths") or body.get("files") or []
+        if not isinstance(paths, list):
+            raise ValueError("paths must be a list.")
+        if action == "command":
+            command = str(body.get("command") or "").strip()
+            if not command:
+                raise ValueError("Command is empty.")
+            if toolkit.is_destructive(command) and not confirm:
+                return {"needs_confirm": True, "destructive": True, "action": action,
+                        "output": "This command looks destructive. Confirm to run it."}
+            result = engine.run_command(command, timeout=timeout, kind="manual")
+        elif action == "tests":
+            result = engine.run_tests(body.get("command") or None, timeout=timeout)
+        elif action == "targeted_tests":
+            result = engine.run_targeted_tests(body.get("test_files") or paths, timeout=timeout)
+        elif action == "build":
+            result = engine.run_build(timeout=timeout)
+        elif action == "smoke":
+            result = engine.run_smoke(paths, timeout=timeout, explicit_command=body.get("command") or None)
+        elif action == "verify":
+            changed = self._clean_paths(paths) if paths else self.changed_paths_from_git()
+            affected = []
+            if changed:
+                try:
+                    affected = list(self.index.impact_of(changed, max_depth=3).get("affected_tests") or [])[:12]
+                except Exception:
+                    affected = []
+            execution = engine.verify(
+                changed=changed, test_files=affected, run_build_if_available=True,
+                run_smoke=bool(body.get("smoke")), timeout=timeout,
+            )
+            review = self.static_review(changed) if changed else {
+                "findings": [], "summary": summarize_findings([]), "files": [],
+            }
+            findings = review.get("findings") or []
+            by_severity = (review.get("summary") or {}).get("by_severity") or {}
+            ok = bool(execution.get("passed")) and not by_severity.get("critical") and not by_severity.get("high")
+            supervisor = {
+                "status": "pass" if ok else "fail",
+                "passed": ok, "blocking": not ok,
+                "executed": bool(execution.get("executed")),
+                "reasons": (["Verification passed."] if ok else ["Verification or blocking static findings failed."]),
+                "findings_summary": review.get("summary"),
+                "verification": {"passed": bool(execution.get("passed")),
+                                   "failed_steps": list(execution.get("failed_steps") or [])},
+            }
+            result = {
+                "action": "verify", "passed": ok, "ok": ok,
+                "executed": execution.get("executed"), "steps": execution.get("steps"),
+                "status": execution.get("status"), "output": execution.get("output"),
+                "changed": changed, "affected_tests": affected,
+                "findings": findings, "review_summary": review.get("summary"),
+                "supervisor": supervisor, "diagnoses": execution.get("diagnoses"),
+            }
+        else:
+            raise ValueError("Unsupported execution action.")
+        return redact_deep(result)
+
+    def model_route_info(self, body):
+        settings = self.memory.settings
+        provider = body.get("provider") or settings.get("provider") or "auto"
+        local_only = bool(body.get("local_only", settings.get("local_only", False)))
+        base_url = body.get("base_url")
+        if not base_url and (local_only or str(provider).lower() == "ollama"):
+            base_url = self._ollama_host(str(body.get("host") or "").strip() or None)
+        route = route_model(
+            provider=provider, model=str(body.get("model") or settings.get("model") or ""),
+            base_url=base_url, local_only=local_only,
+            task=str(body.get("task") or ""), role=body.get("role") or None,
+            settings=settings, hardware_info=hardware.detect_hardware(self.root),
+        )
+        return redact_deep(route)
+
+    def failure_overview(self, limit=20):
+        try:
+            limit = max(1, min(100, int(limit)))
+        except (TypeError, ValueError):
+            limit = 20
+        return {
+            "failures": dict(self.memory.data.get("failures") or {}),
+            "bugs": dict(self.memory.data.get("bugs") or {}),
+            "decisions": dict(self.memory.data.get("decisions") or {}),
+            "history": self.execution_engine.failure_history(limit=limit),
+            "stats": self.memory.stats(),
         }
 
     def diff_info(self, rel=None):
@@ -1051,15 +1235,36 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     q = (self.query().get("q") or [""])[0].strip()
                     if not q:
                         raise ValueError("Missing query.")
+                    results = app.search_results(q, limit=10)
                     return self.send_json(200, {
-                        "results": app.index.search_text(q, limit=10),
-                        "matches": [
-                            {"path": rel, "score": round(score, 2), "matched": matched[:8]}
-                            for rel, score, matched in app.index.score_files(q, limit=10)
-                        ],
+                        "results": results,
+                        "matches": results,
+                        "text": app.index.search_text(q, limit=10),
                     })
                 if route == "/api/index":
                     return self.send_json(200, app.index_overview())
+                if route == "/api/architecture":
+                    return self.send_json(200, app.architecture_overview())
+                if route == "/api/graph":
+                    limit = (self.query().get("limit") or ["180"])[0]
+                    return self.send_json(200, {"graph": app.knowledge_graph_data(limit)})
+                if route == "/api/review":
+                    q = self.query()
+                    paths = list(q.get("path") or [])
+                    csv_paths = (q.get("paths") or [""])[0].strip()
+                    if csv_paths:
+                        paths.extend(p.strip() for p in csv_paths.split(",") if p.strip())
+                    return self.send_json(200, app.static_review(paths or None))
+                if route == "/api/failures":
+                    return self.send_json(200, app.failure_overview())
+                if route == "/api/model/route":
+                    q = self.query()
+                    return self.send_json(200, app.model_route_info({
+                        "provider": (q.get("provider") or [""])[0],
+                        "model": (q.get("model") or [""])[0],
+                        "role": (q.get("role") or [""])[0],
+                        "task": (q.get("task") or [""])[0],
+                    }))
                 if route == "/api/impact":
                     rel = (self.query().get("path") or [""])[0].strip()
                     if not rel:
@@ -1071,6 +1276,9 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                         "notes": dict(app.memory.data.get("notes") or {}),
                         "architecture": app.memory.get_architecture(),
                         "preferences": dict(app.memory.data.get("preferences") or {}),
+                        "decisions": dict(app.memory.data.get("decisions") or {}),
+                        "bugs": dict(app.memory.data.get("bugs") or {}),
+                        "failures": dict(app.memory.data.get("failures") or {}),
                         "stats": app.memory.stats(),
                     })
                 if route == "/api/stats":
@@ -1157,12 +1365,25 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                     except Exception:
                         installed = []
                     return self.send_json(200, hardware.select_best_model_for_task(complexity, installed, hw))
+                if route == "/api/review":
+                    paths = body.get("paths") or body.get("files") or ([body.get("path")] if body.get("path") else None)
+                    if paths is not None and not isinstance(paths, list):
+                        raise ValueError("paths must be a list.")
+                    return self.send_json(200, app.static_review(paths))
+                if route == "/api/execute":
+                    return self.send_json(200, app.run_execution(body))
+                if route == "/api/model/route":
+                    return self.send_json(200, app.model_route_info(body))
                 if route == "/api/terminal":
                     return self.send_json(200, app.run_terminal(body))
                 if route == "/api/memory":
                     action = str(body.get("action") or "save").strip().lower()
                     key = str(body.get("key") or "").strip()
                     value = body.get("value")
+                    bucket = str(body.get("bucket") or "").strip().lower()
+                    bucket_map = {"decision": "decisions", "decisions": "decisions",
+                                  "bug": "bugs", "bugs": "bugs",
+                                  "failure": "failures", "failures": "failures"}
                     if action == "save":
                         if not key or value is None:
                             raise ValueError("key and value are required.")
@@ -1171,16 +1392,40 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                         if not key or value is None:
                             raise ValueError("key and value are required.")
                         app.memory.set_architecture(key, str(value))
+                    elif action == "prefer":
+                        if not key or value is None:
+                            raise ValueError("key and value are required.")
+                        app.memory.set_preference(key, str(value))
+                    elif action in bucket_map:
+                        if not key or value is None:
+                            raise ValueError("key and value are required.")
+                        app.memory.set_engineering(bucket_map[action], key, str(value))
                     elif action == "delete":
                         if not key:
                             raise ValueError("key is required.")
-                        app.memory.delete_note(key)
+                        if bucket in bucket_map:
+                            app.memory.delete_engineering(bucket_map[bucket], key)
+                        elif bucket == "architecture":
+                            app.memory.delete_architecture(key)
+                        elif bucket == "preferences":
+                            app.memory.delete_preference(key)
+                        else:
+                            app.memory.delete_note(key)
+                    elif action == "delete_engineering":
+                        if not key or bucket not in bucket_map:
+                            raise ValueError("bucket and key are required.")
+                        app.memory.delete_engineering(bucket_map[bucket], key)
                     else:
                         raise ValueError("Unsupported memory action.")
                     return self.send_json(200, {
                         "ok": True,
                         "notes": dict(app.memory.data.get("notes") or {}),
                         "architecture": app.memory.get_architecture(),
+                        "preferences": dict(app.memory.data.get("preferences") or {}),
+                        "decisions": dict(app.memory.data.get("decisions") or {}),
+                        "bugs": dict(app.memory.data.get("bugs") or {}),
+                        "failures": dict(app.memory.data.get("failures") or {}),
+                        "stats": app.memory.stats(),
                     })
                 if route == "/api/ollama/pull":
                     model_name = str(body.get("name") or body.get("model") or "").strip()
@@ -1309,6 +1554,29 @@ def make_handler(app, quiet=True, bound_host="127.0.0.1"):
                         allowed["ollama_tool_mode"] = tm
                     if "local_only" in body:
                         allowed["local_only"] = bool(body["local_only"])
+                    if "fallback_provider" in body:
+                        fp = str(body["fallback_provider"] or "").strip().lower()
+                        if fp and fp not in providers.PROVIDERS:
+                            raise ValueError("Unknown fallback provider.")
+                        allowed["fallback_provider"] = fp
+                    if "fallback_model" in body:
+                        allowed["fallback_model"] = str(body["fallback_model"] or "")[:200]
+                    if "fallback_base_url" in body:
+                        allowed["fallback_base_url"] = str(body["fallback_base_url"] or "")[:300]
+                    if "allow_local_fallback" in body:
+                        allowed["allow_local_fallback"] = bool(body["allow_local_fallback"])
+                    if "role_models" in body:
+                        rm = body["role_models"]
+                        if isinstance(rm, dict):
+                            allowed["role_models"] = json.dumps(rm, ensure_ascii=False)[:8000]
+                        elif isinstance(rm, str):
+                            if rm.strip():
+                                parsed_rm = json.loads(rm)
+                                if not isinstance(parsed_rm, dict):
+                                    raise ValueError("role_models must be a JSON object.")
+                            allowed["role_models"] = rm[:8000]
+                        else:
+                            raise ValueError("role_models must be an object or JSON string.")
                     eff_local = allowed.get("local_only", bool(app.memory.settings.get("local_only", False)))
                     eff_host = allowed.get("ollama_host", app.memory.settings.get("ollama_host") or "")
                     if eff_local and ollama_client.classify_host(eff_host or None) == "public":
