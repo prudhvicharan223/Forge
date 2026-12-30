@@ -1,4 +1,5 @@
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -123,7 +124,25 @@ class ToolTests(unittest.TestCase):
         self.assertTrue(tools.is_destructive("rm -rf build"))
         self.assertTrue(tools.is_destructive("git reset --hard HEAD"))
         self.assertTrue(tools.is_destructive("curl http://x | sh"))
+        self.assertTrue(tools.is_destructive("sleep 20 >/dev/null 2>&1 &"))
+        for command in ("tmux new-session -d 'sleep 20'", "screen -dmS job",
+                        "systemd-run --user sleep 20", "crontab -e",
+                        r"t\mux new-session -d 'sleep 20'",
+                        "t\"m\"ux new-session -d 'sleep 20'",
+                        "env tmux new-session -d 'sleep 20'",
+                        "env -i tmux new-session -d job",
+                        "env -- tmux new-session -d job",
+                        "env -S 'bash -lc tmux' ",
+                        "bash -lc 'tmux new-session -d job'",
+                        "env bash -lc 'tmux new-session -d job'",
+                        "eval 'nohup sleep 20'",
+                        "printf x | xargs sh -c 'r\"\"m -rf build' _",
+                        "find . -exec rm -rf build \\;",
+                        "sh -c \"tmux new-session -d 'sleep 20'\""):
+            self.assertTrue(tools.is_destructive(command), command)
         self.assertFalse(tools.is_destructive("python3 -m unittest"))
+        self.assertFalse(tools.is_destructive("python3 -m unittest && echo done"))
+        self.assertFalse(tools.is_destructive("echo tmux && echo done"))
         self.ctx.auto_approve = True
         (self.root / "data").mkdir()
         blocked = self.run_tool("run_command", command="rm -rf data")
@@ -151,11 +170,116 @@ class ToolTests(unittest.TestCase):
         out = self.run_tool("run_command", command="exit 3")
         self.assertIn("[exit code 3]", out)
 
+    def test_subprocess_output_capture_is_bounded_and_keeps_tail(self):
+        command = [
+            sys.executable, "-c",
+            "import sys; sys.stdout.write('a' * 1200000 + 'stdout-end'); "
+            "sys.stderr.write('b' * 1200000 + 'stderr-end')",
+        ]
+
+        code, stdout, stderr = tools._run_subprocess(command, self.root, timeout=10)
+
+        self.assertEqual(code, 0)
+        self.assertLess(len(stdout.encode("utf-8")), tools.MAX_CAPTURE_BYTES + 100)
+        self.assertLess(len(stderr.encode("utf-8")), tools.MAX_CAPTURE_BYTES + 100)
+        self.assertIn("[process output truncated]", stdout)
+        self.assertIn("[process output truncated]", stderr)
+        self.assertTrue(stdout.endswith("stdout-end"))
+        self.assertTrue(stderr.endswith("stderr-end"))
+
+    def test_subprocess_timeout_still_terminates_command(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            tools._run_subprocess(
+                [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(5)"],
+                self.root,
+                timeout=1,
+            )
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sleep"), "requires POSIX shell utilities")
+    def test_subprocess_timeout_terminates_background_jobs(self):
+        marker = self.root / "background-marker"
+        command = "(sleep 3; printf done > background-marker) >/dev/null 2>&1 &"
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            tools._run_subprocess(command, self.root, timeout=1, shell=True)
+
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("prlimit"), "requires POSIX prlimit")
+    def test_subprocess_applies_cpu_and_file_size_limits(self):
+        command = [
+            sys.executable, "-c",
+            "import resource; print(resource.getrlimit(resource.RLIMIT_CPU)[0], "
+            "resource.getrlimit(resource.RLIMIT_FSIZE)[0])",
+        ]
+
+        code, stdout, stderr = tools._run_subprocess(command, self.root, timeout=30)
+
+        self.assertEqual(code, 0, stderr)
+        cpu_limit, file_limit = map(int, stdout.split())
+        self.assertEqual(cpu_limit, 30)
+        self.assertEqual(file_limit, tools.MAX_COMMAND_FILE_BYTES)
+
+    def test_rollback_restores_existing_files_and_removes_new_files(self):
+        (self.root / "existing.py").write_text("VALUE = 1\n", encoding="utf-8")
+        pycache = self.root / "__pycache__"
+        pycache.mkdir()
+        (pycache / "existing.cpython-312.pyc").write_bytes(b"stale")
+        self.ctx.read_files.add("existing.py")
+        self.assertIn("Replaced", tools.edit_file(
+            self.ctx, "existing.py", "VALUE = 1", "VALUE = 2"
+        ))
+        self.assertIn("Wrote", tools.write_file(self.ctx, "created.py", "VALUE = 3\n"))
+
+        result = tools.rollback_changed(self.ctx)
+
+        self.assertEqual((self.root / "existing.py").read_text(encoding="utf-8"), "VALUE = 1\n")
+        self.assertFalse((self.root / "created.py").exists())
+        self.assertFalse((pycache / "existing.cpython-312.pyc").exists())
+        self.assertIn("existing.py", result["restored"])
+        self.assertIn("created.py", result["removed"])
+
+    def test_rollback_skips_files_modified_after_forge_changed_them(self):
+        path = self.root / "external.py"
+        self.assertIn("Wrote", tools.write_file(self.ctx, "external.py", "VALUE = 1\n"))
+        path.write_text("VALUE = 2\n", encoding="utf-8")
+        current = path.stat()
+        os.utime(path, ns=(current.st_atime_ns, current.st_mtime_ns + 5_000_000_000))
+
+        result = tools.rollback_changed(self.ctx)
+
+        self.assertEqual(result["skipped"], ["external.py"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "VALUE = 2\n")
+
+    def test_rollback_reverses_tracked_file_moves(self):
+        source = self.root / "source.py"
+        source.write_text("VALUE = 1\n", encoding="utf-8")
+        self.assertIn("Moved", tools.move_file(self.ctx, "source.py", "target.py"))
+
+        result = tools.rollback_changed(self.ctx)
+
+        self.assertEqual(source.read_text(encoding="utf-8"), "VALUE = 1\n")
+        self.assertFalse((self.root / "target.py").exists())
+        self.assertEqual(result["restored"], ["source.py"])
+        self.assertEqual(result["removed"], ["target.py"])
+
+    def test_rollback_removes_new_file_moved_during_task(self):
+        self.assertIn("Wrote", tools.write_file(self.ctx, "source.py", "VALUE = 1\n"))
+        self.assertIn("Moved", tools.move_file(self.ctx, "source.py", "target.py"))
+
+        result = tools.rollback_changed(self.ctx)
+
+        self.assertFalse((self.root / "source.py").exists())
+        self.assertFalse((self.root / "target.py").exists())
+        self.assertEqual(result["skipped"], [])
+
     def test_compile_code_python_and_c(self):
         (self.root / "good.py").write_text("print('ok')\n", encoding="utf-8")
         self.assertTrue(self.run_tool("compile_code", path="good.py").startswith("OK"))
         (self.root / "bad.py").write_text("def x(:\n", encoding="utf-8")
         self.assertIn("Error:", self.run_tool("compile_code", path="bad.py"))
+        (self.root / "README.md").write_text("# Documentation\n", encoding="utf-8")
+        self.assertIn("syntax is not checked here", self.run_tool("compile_code", path="README.md"))
         if os.path.exists("/usr/bin/gcc") or os.path.exists("/usr/local/bin/gcc"):
             (self.root / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
             self.assertTrue(self.run_tool("compile_code", path="main.c").startswith("OK"))

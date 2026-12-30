@@ -115,6 +115,53 @@ class AgentEndToEndTests(unittest.TestCase):
         # parallel review agents each made a model call
         self.assertEqual(report["stats"]["llm_calls"], 6)
 
+    def test_unvalidated_code_change_needs_attention(self):
+        self.mock.queue(
+            {"text": "", "tool_calls": [{"name": "write_file", "input": {
+                "path": "index.html", "content": "<html><body>Hello</body></html>\n",
+            }}]},
+            {"text": "Created the page."},
+        )
+        orch = Orchestrator(
+            self.root, provider="ollama", model="mock", mode="solo",
+            auto_approve=True, stream=False,
+        )
+
+        report = orch.run("Create a basic HTML page.")
+
+        self.assertEqual(report["status"], "needs_attention")
+        self.assertEqual(report["verification"]["verification_level"], "none")
+        self.assertFalse(report["verification"]["verified"])
+        self.assertIn("No validation evidence was available", report["report"])
+
+    def test_failed_verification_rolls_back_unfixed_source_changes(self):
+        original = "def add(a, b):\n    return a - b\n"
+        (self.root / "calc.py").write_text(original, encoding="utf-8")
+        (self.root / "test_calc.py").write_text(
+            "import unittest\nfrom calc import add\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self): self.assertEqual(add(2, 3), 5)\n",
+            encoding="utf-8",
+        )
+        self.mock.queue(
+            {"text": "", "tool_calls": [{"name": "read_file", "input": {"path": "calc.py"}}]},
+            {"text": "", "tool_calls": [{"name": "edit_file", "input": {
+                "path": "calc.py", "old_string": "return a - b", "new_string": "return a * b",
+            }}]},
+            {"text": "Updated the implementation."},
+        )
+        orch = Orchestrator(
+            self.root, provider="ollama", model="mock", mode="solo",
+            auto_approve=True, max_repairs=0, stream=False,
+        )
+
+        report = orch.run("Fix calc.add so the existing test passes.")
+
+        self.assertEqual(report["status"], "needs_attention")
+        self.assertEqual((self.root / "calc.py").read_text(encoding="utf-8"), original)
+        self.assertEqual(report["verification"]["rollback"]["restored"], ["calc.py"])
+        self.assertIn("Rolled back original files: calc.py", report["report"])
+
     def test_provider_error_is_reported_not_hidden(self):
         self.mock.queue(*[{"status": 400, "text": "model does not exist"}] * 4)
         orch = Orchestrator(self.root, provider="ollama", model="bad-model", mode="solo", auto_approve=True)

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -90,6 +91,52 @@ class CodeIndexTests(unittest.TestCase):
         summary = self.index.summary()
         self.assertIn("python", summary)
         self.assertIn("5 files", summary)
+
+    def test_project_info_detects_framework_entry_point_and_tests(self):
+        (self.root / "package.json").write_text(
+            '{"main":"src/server.js","scripts":{"test":"jest"},'
+            '"dependencies":{"next":"14.0.0","react":"18.0.0"}}',
+            encoding="utf-8",
+        )
+        (self.root / "src").mkdir()
+        (self.root / "src" / "server.js").write_text("module.exports = {};\n", encoding="utf-8")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_app.py").write_text("def test_app(): pass\n", encoding="utf-8")
+
+        info = self.index.project_info()
+
+        self.assertEqual(info["type"], "node")
+        self.assertEqual(info["frameworks"], ["Next.js", "React"])
+        self.assertEqual(info["entry_points"], ["src/server.js"])
+        self.assertEqual(info["test_files"], ["tests/test_app.py"])
+        self.assertEqual(info["test_script"], "npm test --silent")
+
+        package = json.loads((self.root / "package.json").read_text(encoding="utf-8"))
+        package["main"] = "../outside.js"
+        (self.root / "package.json").write_text(json.dumps(package), encoding="utf-8")
+        info = self.index.project_info()
+        self.assertNotIn("../outside.js", info["entry_points"])
+
+        (self.root / "node_modules" / "hidden").mkdir(parents=True)
+        (self.root / "node_modules" / "hidden" / "index.js").write_text(
+            "module.exports = {};\n", encoding="utf-8"
+        )
+        package["main"] = "node_modules/hidden/index.js"
+        (self.root / "package.json").write_text(json.dumps(package), encoding="utf-8")
+        info = self.index.project_info()
+        self.assertNotIn("node_modules/hidden/index.js", info["entry_points"])
+
+    def test_project_info_detects_python_framework_from_requirements(self):
+        (self.root / "requirements.txt").write_text(
+            "fastapi>=0.100\nuvicorn>=0.23\n",
+            encoding="utf-8",
+        )
+
+        info = self.index.project_info()
+
+        self.assertEqual(info["type"], "python-project")
+        self.assertEqual(info["frameworks"], ["FastAPI"])
+        self.assertEqual(info["languages"]["python"], 3)
 
 
 if __name__ == "__main__":

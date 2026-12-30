@@ -648,12 +648,25 @@
         appendFeed(el("div", "system-note", "Approval " + (ev.allowed ? "granted." : "denied.")));
         break;
       case "verify":
-        var vc = el("div", "verify-card " + (ev.ok ? "pass" : "fail"));
-        vc.textContent = (ev.ok ? "✓ Verification passed" : "✕ Verification failed") +
-          (ev.command ? " — " + ev.command : ev.test_found ? " — tests not run" : " — no test runner found");
+        var verified = ev.verified !== undefined ? ev.verified : ev.ok;
+        var vc = el("div", "verify-card " + (verified ? "pass" : "fail"));
+        vc.textContent = (!ev.ok ? "✕ Verification failed" :
+          verified ? "✓ Verification passed" : "⚠ Verification evidence unavailable") +
+          (ev.command ? " — " + ev.command :
+            ev.test_found ? " — tests not run" :
+            ev.verification_level === "syntax_only" ? " — syntax/build checks only" :
+            ev.verification_level === "not_applicable" ? " — no code changes to validate" :
+            " — no usable validator found");
         if (ev.diagnosis && ev.diagnosis.brief) vc.appendChild(el("pre", "mono", ev.diagnosis.brief));
         (ev.issues || []).forEach(function (iss) { vc.appendChild(el("pre", "mono", iss)); });
         appendFeed(vc);
+        break;
+      case "rollback":
+        var rollbackParts = [];
+        if (ev.restored && ev.restored.length) rollbackParts.push("restored " + ev.restored.join(", "));
+        if (ev.removed && ev.removed.length) rollbackParts.push("removed " + ev.removed.join(", "));
+        if (ev.skipped && ev.skipped.length) rollbackParts.push("skipped " + ev.skipped.join(", "));
+        appendFeed(el("div", "system-note", "Rollback: " + (rollbackParts.join("; ") || "no changes were safe to restore.")));
         break;
       case "plan":
         if (ev.task_plan) {
@@ -1377,10 +1390,28 @@
       var box = $("archSummary");
       box.innerHTML = "";
       var arch = data.architecture || {};
+      var project = data.project || {};
       var row = el("div", "item-row");
-      row.appendChild(el("div", "item-path", (arch.files_count || 0) + " files indexed"));
-      if (arch.summary) row.appendChild(el("div", "item-meta", arch.summary));
+      row.appendChild(el("div", "item-path", (project.type || "Project") + " - " + (arch.files || 0) + " files indexed"));
+      var projectMeta = (project.frameworks || []).join(", ");
+      if (projectMeta) row.appendChild(el("div", "item-meta", projectMeta));
       box.appendChild(row);
+      (project.entry_points || []).forEach(function (path) {
+        var entry = el("div", "item-row clickable");
+        entry.appendChild(el("div", "item-path", "Entry: " + path));
+        entry.addEventListener("click", function () { openFile(path); });
+        box.appendChild(entry);
+      });
+      (arch.hubs || []).forEach(function (hub) {
+        var path = Array.isArray(hub) ? hub[0] : hub.path;
+        var dependents = Array.isArray(hub) ? hub[1] : hub.dependents;
+        if (!path) return;
+        var item = el("div", "item-row clickable");
+        item.appendChild(el("div", "item-path", path));
+        item.appendChild(el("div", "item-meta", (dependents || 0) + " dependent modules"));
+        item.addEventListener("click", function () { openFile(path); });
+        box.appendChild(item);
+      });
       (arch.cycles || []).forEach(function (c) {
         box.appendChild(el("div", "item-row", "Cycle: " + (Array.isArray(c) ? c.join(" → ") : String(c))));
       });
