@@ -31,6 +31,9 @@ SKIP_DIRS = {
     ".pytest_cache", ".mypy_cache", "target", ".agent", ".next", "coverage",
 }
 MAX_OUTPUT = 20000
+MAX_CAPTURE_BYTES = 1_000_000
+MAX_COMMAND_CPU_SECONDS = 600
+MAX_COMMAND_FILE_BYTES = 1024 * 1024 * 1024
 MAX_LINES = 2000
 MAX_GREP_HITS = 100
 MAX_SEARCH_BYTES = 2_000_000
@@ -80,8 +83,16 @@ DESTRUCTIVE_PATTERNS = [
     r"\bshutdown\b",
     r"\breboot\b",
     r":\(\)\s*\{",
+    r"(?<!&)&(?!&)(?:\s|$)",
 ]
 DESTRUCTIVE_RX = re.compile("|".join(DESTRUCTIVE_PATTERNS), re.IGNORECASE)
+DETACHED_COMMANDS = {
+    "nohup", "setsid", "disown", "tmux", "screen", "systemd-run",
+    "daemonize", "start-stop-daemon", "at", "crontab", "xargs", "find",
+    "parallel", "env", "eval",
+    "command", "exec", "builtin", "sh", "bash", "dash", "zsh", "fish",
+    "pwsh", "powershell", "cmd", "time", "timeout", "nice",
+}
 
 TOOLS = [
     {
@@ -335,6 +346,7 @@ class ToolContext:
         self.read_files = set()
         self.read_mtimes = {}
         self.changed = set()
+        self.created_files = set()
         self._backed_up = set()
         self._lock = threading.RLock()
         self._tool_stats = {}  # name -> {"calls": int, "errors": int, "ms": float}
@@ -527,8 +539,10 @@ def check_syntax_content(path, content):
             proc = subprocess.run(["node", "--check", tmp], capture_output=True, text=True, timeout=20)
             if proc.returncode != 0:
                 return (proc.stderr or proc.stdout).strip()[:800]
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return ""  # Do not block edits if node hangs or fails to spawn
+        except subprocess.TimeoutExpired:
+            return "Node syntax check timed out"
+        except OSError as exc:
+            return "Node syntax checker failed: %s" % exc
         finally:
             _remove(tmp)
     elif lang == "css":
@@ -664,7 +678,8 @@ def write_file(ctx, path, content):
     if full == ctx.root or full.is_dir():
         return "Error: path is a folder: %s" % path
     rel = _rel(ctx, full)
-    if full.exists() and isinstance(ctx, ToolContext) and rel not in ctx.read_files:
+    existed = full.exists()
+    if existed and isinstance(ctx, ToolContext) and rel not in ctx.read_files:
         return "Error: %s already exists. Read it before you write to it, or use edit_file." % rel
     error = check_syntax_content(full, content)
     if error:
@@ -678,6 +693,8 @@ def write_file(ctx, path, content):
     if isinstance(ctx, ToolContext):
         with ctx._lock:
             ctx.changed.add(rel)
+            if not existed:
+                ctx.created_files.add(rel)
             ctx.read_files.add(rel)
             ctx.read_mtimes[rel] = mtime
         if ctx.index is not None:
@@ -760,42 +777,187 @@ def move_file(ctx, source, target):
         return "Error: target already exists: %s" % target
     if not ctx.ask("move_file", "Move %s to %s?" % (_rel(ctx, src), _rel(ctx, dst)), destructive=False):
         return "Error: user denied the move. Ask the user how to continue."
+    source_is_file = src.is_file()
+    source_rel = _rel(ctx, src)
+    target_rel = _rel(ctx, dst)
+    with ctx._lock:
+        source_was_created = source_rel in ctx.created_files
     try:
-        _backup(ctx, src) if src.is_file() else None
+        _backup(ctx, src) if source_is_file and not source_was_created else None
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
     except OSError as exc:
         return "Error: cannot move: %s" % exc
     with ctx._lock:
-        ctx.changed.add(_rel(ctx, src))
-        ctx.changed.add(_rel(ctx, dst))
+        ctx.changed.add(source_rel)
+        ctx.changed.add(target_rel)
+        if source_is_file:
+            ctx.created_files.add(target_rel)
+            if source_was_created:
+                ctx.created_files.add(source_rel)
+            else:
+                ctx.created_files.discard(source_rel)
+            try:
+                ctx.read_mtimes[target_rel] = dst.stat().st_mtime
+            except OSError:
+                pass
+        ctx.read_mtimes.pop(source_rel, None)
+        ctx.read_files.discard(source_rel)
     if ctx.index is not None:
         ctx.index.invalidate()
     return "Moved %s to %s" % (_rel(ctx, src), _rel(ctx, dst))
 
 
+def rollback_changed(ctx):
+    """Restore tracked file changes from this task's backups where safe."""
+    if not isinstance(ctx, ToolContext):
+        return {"restored": [], "removed": [], "skipped": []}
+    result = {"restored": [], "removed": [], "skipped": []}
+    with ctx._lock:
+        changed = sorted(ctx.changed, reverse=True)
+        created = set(ctx.created_files)
+        expected_mtimes = dict(ctx.read_mtimes)
+        session = ctx._backup_session
+    backup_root = ctx.root / ".agent" / "backups" / session
+    for rel in changed:
+        try:
+            full = _safe_path(ctx, rel)
+            if rel in created:
+                if not full.exists():
+                    result["removed"].append(rel)
+                elif expected_mtimes.get(rel) == full.stat().st_mtime:
+                    full.unlink()
+                    result["removed"].append(rel)
+                else:
+                    result["skipped"].append(rel)
+                continue
+            backup = backup_root / rel
+            if not backup.is_file():
+                result["skipped"].append(rel)
+                continue
+            if full.exists() and expected_mtimes.get(rel) != full.stat().st_mtime:
+                result["skipped"].append(rel)
+                continue
+            full.parent.mkdir(parents=True, exist_ok=True)
+            if full.suffix.lower() == ".py":
+                _atomic_write_text(full, backup.read_bytes().decode("utf-8"))
+                shutil.copymode(backup, full)
+            else:
+                shutil.copy2(backup, full)
+            result["restored"].append(rel)
+        except (OSError, ValueError):
+            result["skipped"].append(rel)
+    if ctx.index is not None and (result["restored"] or result["removed"]):
+        ctx.index.invalidate()
+    return result
+
+
 # ---------- commands ----------
 
 def is_destructive(command):
-    return bool(DESTRUCTIVE_RX.search(command or ""))
+    command = command or ""
+    if DESTRUCTIVE_RX.search(command):
+        return True
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return True
+    command_start = True
+    for token in tokens:
+        if token == "|":
+            return True
+        if token in {";", "&", "&&", "||", "(", ")"}:
+            command_start = True
+            continue
+        if not command_start:
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+            continue
+        executable = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if executable in DETACHED_COMMANDS or "$" in token or "`" in token:
+            return True
+        command_start = False
+    return False
 
 
 def _run_subprocess(cmd, cwd, timeout=120, shell=False):
-    """Run a subprocess with clean process-group termination on timeout."""
+    """Run a subprocess with bounded output capture and process-group timeout cleanup."""
     timeout = max(1, int(timeout))
+    if os.name == "posix" and shutil.which("prlimit"):
+        command = ["/bin/sh", "-c", cmd] if shell else cmd
+        cmd = [
+            shutil.which("prlimit"),
+            "--cpu=%d" % min(timeout, MAX_COMMAND_CPU_SECONDS),
+            "--fsize=%d" % MAX_COMMAND_FILE_BYTES,
+            "--",
+        ] + command
+        shell = False
     kwargs = {
         "cwd": str(cwd),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
         "shell": shell,
     }
     if os.name != "nt":
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
+
+    def drain(stream, captured):
+        output = bytearray()
+        head = None
+        tail = bytearray()
+        truncated = False
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                if head is None:
+                    output.extend(chunk)
+                    if len(output) > MAX_CAPTURE_BYTES:
+                        truncated = True
+                        split = MAX_CAPTURE_BYTES // 2
+                        head = output[:split]
+                        tail = output[-(MAX_CAPTURE_BYTES - split):]
+                        output = None
+                else:
+                    tail.extend(chunk)
+                    if len(tail) > MAX_CAPTURE_BYTES - len(head):
+                        del tail[:len(tail) - (MAX_CAPTURE_BYTES - len(head))]
+        except OSError as exc:
+            captured["error"] = exc
+            return
+        if truncated:
+            output = head + b"\n... [process output truncated] ...\n" + tail
+        captured["text"] = output.decode("utf-8", errors="replace")
+
+    captured = [{}, {}]
+    readers = [
+        threading.Thread(target=drain, args=(proc.stdout, captured[0]), daemon=True),
+        threading.Thread(target=drain, args=(proc.stderr, captured[1]), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+
+    deadline = time.monotonic() + timeout
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        proc.wait(timeout=timeout)
+        for reader in readers:
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(reader.is_alive() for reader in readers):
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        # A shell can exit before background jobs in its process group do.
+        if os.name != "nt":
+            while _process_group_exists(proc.pid):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(min(0.05, remaining))
+        proc.stdout.close()
+        proc.stderr.close()
+    except subprocess.TimeoutExpired as exc:
         if os.name != "nt":
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -804,11 +966,28 @@ def _run_subprocess(cmd, cwd, timeout=120, shell=False):
         else:
             proc.kill()
         try:
-            proc.communicate(timeout=5)
-        except Exception:
-            pass
-        raise
-    return proc.returncode, stdout or "", stderr or ""
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        for reader in readers:
+            reader.join(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+        raise exc
+    for output in captured:
+        if "error" in output:
+            raise OSError("failed to capture subprocess output") from output["error"]
+    return proc.returncode, captured[0].get("text", ""), captured[1].get("text", "")
+
+
+def _process_group_exists(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def run_command(ctx, command, timeout=120, approval_extra=None):
@@ -900,10 +1079,22 @@ def compile_code(ctx, path):
         return "Error: file does not exist: %s" % path
     if not lang:
         return "Error: unknown language for %s" % rel
+    if lang == "javascript" and not shutil.which("node"):
+        return "OK: %s syntax is not checked here (node is not installed)." % rel
+    if lang == "java" and not shutil.which("javac"):
+        return "OK: %s syntax is not checked here (javac is not installed)." % rel
+    if lang in {"html", "markdown", "shell", "sql", "toml", "xml", "yaml"}:
+        return "OK: %s syntax is not checked here (no validator is configured)." % rel
     content = full.read_text(encoding="utf-8", errors="replace")
     error = check_syntax_content(full, content)
     if error:
         return "Error: %s failed: %s" % (rel, error)
+    if lang in {"python", "json"}:
+        return "OK: %s syntax check passed." % rel
+    if lang == "javascript":
+        return "OK: %s passes node --check." % rel
+    if lang == "css":
+        return "OK: %s passes CSS brace validation." % rel
     checks = {
         "c": ["gcc", ["-fsyntax-only", str(full)]],
         "cpp": ["g++", ["-fsyntax-only", str(full)]],
@@ -942,7 +1133,7 @@ def compile_code(ctx, path):
         return "Error: compiler check timed out for %s." % rel
     except OSError as exc:
         return "Error: compiler check failed for %s: %s" % (rel, exc)
-    return "OK: %s syntax check passed." % rel
+    return "OK: %s syntax is not checked here (no validator is configured)." % rel
 
 
 def install_package(ctx, package, manager=None):

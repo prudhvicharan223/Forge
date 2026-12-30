@@ -481,6 +481,7 @@ class App:
         arch = self.index.architecture_summary()
         return {
             "summary": self.index.summary(),
+            "project": self.index.project_info(),
             "architecture": arch,
             "files": self.index.index()[:200],
         }

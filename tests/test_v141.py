@@ -115,6 +115,67 @@ class TestV141ReliabilityFixes(unittest.TestCase):
         finally:
             mock_srv.close()
 
+    def test_verify_report_does_not_claim_checks_that_did_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("Documentation only.\n", encoding="utf-8")
+            orch = orchestrator.Orchestrator(
+                root, provider="ollama", model="mock",
+                base_url="http://127.0.0.1:11434", mode="solo", stream=False,
+            )
+            orch.tool_ctx.changed.add("README.md")
+
+            check = orch.verify()
+            report = orch._report(
+                "Review documentation", orchestrator.Stats(), [], "completed",
+                "Updated documentation.", check,
+            )
+
+            self.assertTrue(check["ok"])
+            self.assertEqual(check["verification_level"], "not_applicable")
+            self.assertTrue(check["verified"])
+            self.assertEqual(check["compile_unavailable"], [])
+            self.assertIn("No changed files received a syntax/build check.", report["report"])
+            self.assertIn("No test runner was found", report["report"])
+            self.assertNotIn("Syntax check passed for changed files", report["report"])
+
+            (root / "index.html").write_text("<html><body></body></html>\n", encoding="utf-8")
+            orch.tool_ctx.changed.add("index.html")
+            unverified = orch.verify()
+            self.assertEqual(unverified["verification_level"], "none")
+            self.assertFalse(unverified["verified"])
+
+            (root / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+            orch.tool_ctx.changed.add("module.py")
+            syntax_check = orch.verify()
+            self.assertEqual(syntax_check["verification_level"], "none")
+            self.assertEqual(syntax_check["compile_checked"], ["module.py"])
+            self.assertFalse(syntax_check["verified"])
+
+    def test_failed_verification_rolls_back_tracked_file_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "module.py"
+            original.write_text("VALUE = 1\n", encoding="utf-8")
+            orch = orchestrator.Orchestrator(
+                root, provider="ollama", model="mock",
+                base_url="http://127.0.0.1:11434", mode="solo", stream=False,
+            )
+            orch.tool_ctx.read_files.add("module.py")
+            self.assertIn("Replaced", orchestrator.toolkit.edit_file(
+                orch.tool_ctx, "module.py", "VALUE = 1", "VALUE = 2"
+            ))
+            self.assertIn("Wrote", orchestrator.toolkit.write_file(
+                orch.tool_ctx, "new_module.py", "VALUE = 3\n"
+            ))
+
+            rollback = orchestrator.toolkit.rollback_changed(orch.tool_ctx)
+
+            self.assertEqual(original.read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertFalse((root / "new_module.py").exists())
+            self.assertCountEqual(rollback["restored"], ["module.py"])
+            self.assertCountEqual(rollback["removed"], ["new_module.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

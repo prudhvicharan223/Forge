@@ -8,6 +8,12 @@ on:
       - "README.md"
       - "RELEASE_NOTES.md"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the GitHub release after the build and smoke test pass
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -171,6 +177,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
     needs: windows
     runs-on: ubuntu-latest
     steps:

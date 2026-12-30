@@ -28,6 +28,10 @@ from engine import READ_ONLY_TOOL_NAMES, AgentLoop, Stats
 from memory import Memory
 
 EXIT_RX = re.compile(r"\[exit code (\d+)\]")
+NON_CODE_EXTENSIONS = {
+    ".adoc", ".gif", ".ico", ".jpeg", ".jpg", ".md", ".pdf", ".png",
+    ".rst", ".svg", ".txt", ".webp",
+}
 
 SPECIALIST_LABELS = {
     "architect": "Architect",
@@ -215,12 +219,22 @@ class Orchestrator:
     def verify(self):
         """Compile changed files and run the detected test command."""
         issues = []
+        compile_checked = []
+        compile_unavailable = []
         for rel in self._changed_files():
             path = self.root / rel
-            if path.is_file() and toolkit.language_of(rel):
+            if not path.is_file() or path.suffix.lower() in NON_CODE_EXTENSIONS:
+                continue
+            if toolkit.language_of(rel):
                 out = toolkit.compile_code(self.tool_ctx, rel)
                 if out.startswith("Error:"):
                     issues.append(out)
+                elif "syntax is not checked here" in out:
+                    compile_unavailable.append(rel)
+                else:
+                    compile_checked.append(rel)
+            else:
+                compile_unavailable.append(rel)
         command = toolkit.detect_test_command(self.root)
         ran = False
         output = ""
@@ -248,9 +262,18 @@ class Orchestrator:
             "ran": ran, "ok": not issues, "issues": issues, "repairs": 0,
             "command": command if ran else "", "output": output[-4000:],
             "test_found": bool(command), "changed": changed,
+            "compile_checked": compile_checked,
+            "compile_unavailable": compile_unavailable,
+            "verification_level": (
+                "tests" if ran else
+                "syntax_only" if compile_checked and not compile_unavailable else
+                "none" if any(Path(rel).suffix.lower() not in NON_CODE_EXTENSIONS for rel in changed) else
+                "not_applicable"
+            ),
             "affected_tests": affected_tests,
             "diagnosis": diagnosis,
         }
+        result["verified"] = result["ok"] and result["verification_level"] != "none"
         self.emit("verify", **result)
         return result
 
@@ -310,7 +333,10 @@ class Orchestrator:
                 severity="info", priority=7,
             )
             check = self.verify()
-        self._set_subtask(task_plan, "sub-verify", "completed" if check["ok"] else "failed")
+        if not check["ok"]:
+            check["rollback"] = toolkit.rollback_changed(self.tool_ctx)
+            self.emit("rollback", **check["rollback"])
+        self._set_subtask(task_plan, "sub-verify", "completed" if check["verified"] else "failed")
         check["repairs"] = check.get("repairs", 0) + attempts
         return check
 
@@ -342,7 +368,7 @@ class Orchestrator:
         if self._is_cancelled():
             return self._report(task, total, logs, "cancelled", "Task cancelled by user.", check,
                                 task_plan=task_plan)
-        status = "completed" if check["ok"] and developer.get("ok") else "needs_attention"
+        status = "completed" if check["verified"] and developer.get("ok") else "needs_attention"
         summary = developer.get("text", "")
         if note:
             summary = (summary + "\n\n" + note).strip()
@@ -514,7 +540,7 @@ class Orchestrator:
                     body=c["reason"], files=[c["file"]], severity="medium", priority=9,
                 )
 
-        status = "completed" if check["ok"] else "needs_attention"
+        status = "completed" if check["verified"] else "needs_attention"
         return self._report(task, total, logs, status, primary_summary, check,
                             plan=plan, reviews=reviews, conflicts=conflicts, task_plan=task_plan)
 
@@ -579,7 +605,16 @@ class Orchestrator:
         if check is None:
             lines.append("- Not run.")
         elif check["ok"]:
-            lines.append("- Syntax check passed for changed files.")
+            if check.get("compile_checked"):
+                lines.append("- Syntax/build checks passed for: " + ", ".join(check["compile_checked"]))
+            elif check.get("changed"):
+                lines.append("- No changed files received a syntax/build check.")
+            else:
+                lines.append("- No changed files were available for syntax/build checks.")
+            if check.get("compile_unavailable"):
+                lines.append("- Syntax/build checks were unavailable for: " + ", ".join(check["compile_unavailable"]))
+            if not check.get("verified"):
+                lines.append("- No validation evidence was available for changed code; this task requires attention.")
             if check.get("repairs"):
                 lines.append("- Auto-repair: %d repair attempt(s) before the check passed." % check["repairs"])
             if check["ran"]:
@@ -592,6 +627,14 @@ class Orchestrator:
             lines.append("- Verification FAILED after %d repair attempt(s):" % self.max_repairs)
             for issue in check["issues"]:
                 lines.append("```\n%s\n```" % issue[-2000:])
+        if check is not None:
+            rollback = check.get("rollback") or {}
+            if rollback.get("restored"):
+                lines.append("- Rolled back original files: " + ", ".join(rollback["restored"]))
+            if rollback.get("removed"):
+                lines.append("- Removed task-created files: " + ", ".join(rollback["removed"]))
+            if rollback.get("skipped"):
+                lines.append("- Rollback skipped files that could not be safely restored: " + ", ".join(rollback["skipped"]))
         lines.append("")
         if reviews:
             lines.append("## Reviews")

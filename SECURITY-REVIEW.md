@@ -1,7 +1,7 @@
 # Security Review
 
-This report reflects the reviewed worktree. Its documentation-only commit does
-not include the other uncommitted source changes described below.
+This report summarizes the security review of the current worktree and the
+mitigations included with it.
 
 ## Current findings
 
@@ -33,6 +33,12 @@ filesystem or network isolation.
   address the current findings above.
 - Documentation was narrowed to distinguish process-group cleanup from
   isolation and note that other detachment mechanisms can escape.
+- Live benchmark test execution now requires the explicit
+  `--allow-model-code-execution` opt-in and only approves the detected unittest
+  command. This is user consent, not a sandbox: model-authored code still runs
+  with the current user's permissions.
+- Benchmark results no longer include the configured connection URL, avoiding
+  credential leakage from userinfo or URL parameters.
 
 ## Scope and limitations
 

@@ -77,6 +77,7 @@ Open http://127.0.0.1:8765 (`--open` opens it for you). The workspace has:
 
 - **Chat**: live streamed agent output, task progress chips, agent activity, approval cards, and the final report.
 - **Explorer**: project file tree with a filter. Click a file to open it.
+- **Architecture**: detected project type and frameworks, clickable entry points and dependency hubs, and import cycles.
 - **Editor**: view and edit files with Save (Ctrl+S) and Reload. Changes are backed up first and syntax-checked.
 - **Terminal**: run shell commands in the project. Destructive commands ask for confirmation.
 - **Settings**: provider, model, mode, auto-approve, and max steps.
@@ -112,6 +113,9 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
 5. If a check fails, a Debugger agent reads the error, fixes the root cause, and the check runs again. This repeats up to `--max-repairs` times.
 6. It finishes with a report: summary, changed files, verification result, usage, and timing.
 
+The report distinguishes passed tests, syntax/build-only checks, and cases where no validation command or supported syntax checker was available. Code changes without validation evidence finish as `needs_attention`, not `completed`.
+If verification still fails after bounded repair attempts, Forge rolls back tool-tracked file edits where task backups and timestamps make restoration safe; untracked or externally modified files are reported as skipped.
+
 ### Solo mode and Team mode
 
 - **Solo** runs one Developer agent loop with focused `relevant_context()`, then verification and self-repair (with live `plan` and `subtask_update` tracking).
@@ -124,7 +128,7 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
 ## v1.4.1 Highlights
 
 - **Bug fixes from v1.4.0 audit**: Clears stale `.pyc` bytecode on `.py` rewrites (`tools.py`), excludes embedding models in `select_best_model_for_task()`, ranks symbol matches before truncation, adds binary-file guards to `/api/grep` and `/api/refactor/rename`, scopes specialist file reservations to `own_files`, attaches `affected_tests` to debugger diagnostics, adds persistent checkpoint dismissal (`POST /api/checkpoints/delete`), and blocks identifier rename on dirty tabs.
-- **Repeatable benchmark suite**: Run `python3 -m tests.bench_v141` for live completion, repair, recovery, token, RSS, and indexing metrics.
+- **Deterministic benchmark harness**: `python3 -m tests.bench_v141` exercises the orchestrator with a scripted `MockLLM` and measures real repository indexing. Its model results are not live-model performance measurements.
 
 ## v1.4.0 Highlights
 
@@ -140,6 +144,28 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
 - **12 built-in Engineering Workflows** (`GET /api/workflows`) directly launching real Solo/Team orchestrator runs.
 - **Code Studio upgrades**: Multi-tab syntax highlighting, Find & Replace (`Ctrl/Cmd+F`), Go to Line (`Ctrl/Cmd+G`), Safe Format (`Shift+Alt+F`, `POST /api/format`), structured syntax diagnostics with Jump-to-Line, Autosave, Unified & Side-by-Side Diff Viewer (`GET /api/diff`), and Explorer Git Status strip (`GET /api/git/status`).
 - **Prompt-injection hardening**: Explicit untrusted-content boundary rules in `engine.BASE_RULES`, alongside Origin/Host CSRF guards, `x-frame-options: DENY`, secret redaction, path traversal protection, and destructive-action approval gates.
+
+## Engineering benchmarks
+
+Run the opt-in live-provider suite against real engineering tasks:
+
+```bash
+python3 -m tests.bench_live --provider ollama --model qwen2.5-coder:7b --allow-model-code-execution
+```
+
+It covers generation, multi-file changes, project understanding, diagnosis,
+repair, test generation, failed-build recovery, team coordination, large-repo
+analysis, local reliability, and checkpoint recovery. The harness reports
+task/test success, first-attempt success, repairs, duration, token use, and peak
+RSS as JSON; it does not install dependencies. Test scenarios require the
+explicit `--allow-model-code-execution` flag because model-authored tests and
+imports run with the current user's permissions; when enabled, only the
+detected Python unittest command is approved in each temporary project. Cloud
+providers require `--allow-cloud`. Use `--scenario` to limit cost and
+`--output results.json` to save measurements. Connection URLs are not included
+in output. Live-model results are not compared with v1.4.1 because the existing
+baseline is mock-based. Results are only emitted when the suite is run; none
+are claimed in this repository.
 
 ## Ollama Setup & Troubleshooting
 
@@ -179,6 +205,9 @@ The agent has these tools. Each has a schema and returns plain text.
 
 - All paths must stay inside the project folder. Paths outside it are rejected.
 - Commands, deletes, moves, installs, and commits need approval, unless auto-approve is on. Deletes and destructive commands (like `rm -rf`, `git reset --hard`, `sudo`, piping `curl` to `sh`) always need approval, even with `--yolo`.
+- Command and test output capture is capped at 1 MB per stream, retaining the beginning and end of oversized output.
+- On POSIX systems with `prlimit`, subprocesses inherit a per-command CPU-time cap and a 1 GiB maximum individual file size. Timeouts terminate the launched process group, including ordinary shell background jobs. Known detachment/scheduling tools, shell indirection, command wrappers, and pipelines (`nohup`, `setsid`, `tmux`, `screen`, `systemd-run`, `at`, `crontab`, `env`, `eval`, `xargs`, `find`, `parallel`, shell interpreters, and `|`) require destructive-action approval; other detachment mechanisms may escape process-group cleanup. Other platforms retain wall-clock timeout and output bounds. These controls are resource limiting, not filesystem or network isolation.
+- Repository-derived context is escaped as JSON in the task message and is never interpolated into the system prompt.
 - An existing file cannot be overwritten until the agent reads it.
 - Changed files with invalid syntax are rejected and the agent must fix them.
 - The original of every changed or deleted file is copied to `.agent/backups/` once per session.
@@ -192,6 +221,8 @@ The agent has these tools. Each has a schema and returns plain text.
 - Languages: Python, C, C++, Java, JavaScript, TypeScript, Rust, Go, SQL, HTML, CSS, and more.
 - Python uses `ast` for exact symbols and imports. Other languages use pattern parsers.
 - Imports are resolved to local files to build a dependency graph.
+- Project metadata reports detected languages, supported framework dependencies, conventional or manifest-declared entry points, indexed test files, and available manifest test scripts to agents.
+- Agent prompts include dependency hubs and detected import cycles alongside the compact repository map.
 - Search ranks files by keyword match against symbols, paths, and tokens (with light stemming).
 - `find_references` lists definitions and uses of a symbol across files.
 - The index is cached in `.agent/cache/index.json` and only changed files are re-parsed.
@@ -217,7 +248,7 @@ Every task reports steps, model calls, tool calls, tool errors, input and output
 python3 -m unittest discover -s tests -t .
 ```
 
-The suite has 59 tests. It uses a local mock of all four model APIs (real wire formats, streaming and non-streaming) to test providers, retries, tools, safeguards, code indexing, memory, the end-to-end agent loop with self-repair, the team pipeline, the web server API, and the release and landing page files. No network or API key is needed.
+The suite uses a local mock of all four model APIs (real wire formats, streaming and non-streaming) to test providers, retries, tools, safeguards, code indexing, memory, the end-to-end agent loop with self-repair, the team pipeline, the web server API, and the release and landing page files. No network or API key is needed.
 
 ## Project layout
 
@@ -240,7 +271,7 @@ tests/           Unit, integration, end-to-end tests and the mock model API
 
 ## Releases and Pages
 
-- **Release workflow** (`.github/workflows/release.yml`): runs the tests on Linux, builds `Forge.exe` on Windows with PyInstaller, smoke-tests the exe, packages the Windows downloads, and creates or updates the GitHub Release for the version in `VERSION`.
+- **Release workflow** (`.github/workflows/release.yml`): runs the tests on Linux, builds `Forge.exe` on Windows with PyInstaller, smoke-tests the exe, and packages the Windows downloads. Manual runs build and validate without publishing unless the `publish` input is explicitly enabled.
 - **Pages workflow** (`.github/workflows/pages.yml`): publishes `docs/` to GitHub Pages. Enable Pages once in **Settings → Pages → Build and deployment → Source: GitHub Actions**. GitHub does not let the workflow token turn Pages on by itself.
 - **Landing page** (`docs/index.html`): download links, feature tour, quick start, and FAQ. The primary buttons point to `releases/latest/download/Forge-Windows.exe`.
 

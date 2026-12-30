@@ -44,6 +44,18 @@ STOP_WORDS = {
     "const", "function", "class",
 }
 IGNORED_SYMBOLS = {"if", "for", "while", "switch", "catch", "return", "new", "else"}
+FRAMEWORK_DEPENDENCIES = {
+    "Angular": {"@angular/core"},
+    "Django": {"django"},
+    "Electron": {"electron"},
+    "Express": {"express"},
+    "FastAPI": {"fastapi"},
+    "Flask": {"flask"},
+    "Next.js": {"next"},
+    "React": {"react"},
+    "Svelte": {"svelte"},
+    "Vue": {"vue"},
+}
 
 # Pre-compiled per-language regex patterns for fast indexing
 _RAW_PATTERNS = {
@@ -814,17 +826,37 @@ class CodeIndex:
             return "\n".join(lines)
 
     def project_info(self):
-        """Detect project type, entry points, and test setup."""
+        """Summarize project manifests, frameworks, entry points, and tests."""
         with self._lock:
             self.refresh()
             info = {}
             root = self.root
+            dependencies = set()
+            entry_points = set()
+            langs = Counter(e.get("lang") for e in self.files.values())
+            info["languages"] = dict(sorted(langs.items()))
+
             if (root / "package.json").exists():
                 info["type"] = "node"
                 try:
                     pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
                     info["scripts"] = list((pkg.get("scripts") or {}).keys())
                     info["deps"] = list((pkg.get("dependencies") or {}).keys())
+                    dependencies.update(
+                        str(name).lower().replace("_", "-")
+                        for section in ("dependencies", "devDependencies", "optionalDependencies")
+                        for name in (pkg.get(section) or {})
+                    )
+                    declared_main = pkg.get("main")
+                    if isinstance(declared_main, str):
+                        candidate = (root / declared_main).resolve()
+                        if root in candidate.parents and candidate.is_file():
+                            rel = candidate.relative_to(root).as_posix()
+                            if rel in self.files:
+                                entry_points.add(rel)
+                    test_script = (pkg.get("scripts") or {}).get("test")
+                    if test_script:
+                        info["test_script"] = "npm test --silent"
                 except (OSError, ValueError):
                     pass
             elif (root / "pyproject.toml").exists() or (root / "requirements.txt").exists() or (root / "setup.py").exists():
@@ -838,8 +870,47 @@ class CodeIndex:
             elif (root / "build.gradle.kts").exists() or (root / "build.gradle").exists():
                 info["type"] = "java-gradle"
             else:
-                langs = Counter(e.get("lang") for e in self.files.values())
                 info["type"] = langs.most_common(1)[0][0] if langs else "empty"
+
+            for manifest_name in ("requirements.txt", "pyproject.toml", "setup.py"):
+                manifest = root / manifest_name
+                try:
+                    text = manifest.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for match in re.finditer(
+                    r"""(?im)^\s*['"]?([a-zA-Z0-9_.-]+)['"]?\s*(?:=|[<>=!~\[])""",
+                    text,
+                ):
+                    dependencies.add(match.group(1).lower().replace("_", "-").replace(".", "-"))
+                for match in re.finditer(
+                    r"""['"]([a-zA-Z][a-zA-Z0-9_.-]*)(?:\[[^]]+\])?\s*(?:[<>=!~;]|['"])""",
+                    text,
+                ):
+                    dependencies.add(match.group(1).lower().replace("_", "-").replace(".", "-"))
+
+            normalized_dependencies = {name.replace(".", "-") for name in dependencies}
+            info["frameworks"] = sorted(
+                framework for framework, packages in FRAMEWORK_DEPENDENCIES.items()
+                if packages & normalized_dependencies
+            )
+
+            conventional_entries = (
+                "main.py", "app.py", "manage.py", "wsgi.py", "asgi.py",
+                "src/main.py", "src/app.py", "index.js", "server.js", "app.js",
+                "src/index.js", "src/main.js", "src/server.js", "src/main.ts",
+                "src/index.ts", "src/main.rs", "main.go", "cmd/main.go",
+            )
+            entry_points.update(
+                rel for rel in conventional_entries
+                if rel in self.files
+                and root in (root / rel).resolve().parents
+                and (root / rel).is_file()
+            )
+            info["entry_points"] = sorted(entry_points)
+            info["test_files"] = sorted(
+                rel for rel in self.files if _is_test_path(rel)
+            )
             info["files"] = len(self.files)
             return info
 
