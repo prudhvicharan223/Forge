@@ -38,8 +38,13 @@ jobs:
       - name: Upload docs folder
         uses: actions/upload-pages-artifact@v5
         with:
+          # A unique name prevents artifacts from earlier attempts of the same
+          # workflow run from making deploy-pages fail with duplicate matches.
+          name: forge-pages-${{ github.run_id }}-${{ github.run_attempt }}
           path: docs
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: forge-pages-${{ github.run_id }}-${{ github.run_attempt }}

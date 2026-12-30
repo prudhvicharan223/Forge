@@ -48,6 +48,8 @@ class PackagingTests(unittest.TestCase):
         pages = (ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
         self.assertIn("actions/deploy-pages", pages)
         self.assertIn("path: docs", pages)
+        self.assertIn("name: forge-pages-${{ github.run_id }}-${{ github.run_attempt }}", pages)
+        self.assertIn("artifact_name: forge-pages-${{ github.run_id }}-${{ github.run_attempt }}", pages)
         html = (ROOT / "docs/index.html").read_text(encoding="utf-8")
         self.assertIn("releases/latest/download/Forge-Windows.exe", html)
         self.assertIn("releases/latest/download/Forge-Windows.zip", html)
