@@ -162,6 +162,7 @@ class CodeIndex:
         self._df = Counter()
         self._avg_doc_len = 1.0
         self.dirty = True
+        self._walk_sig = None
         self._lock = threading.RLock()
         self._cache_path = self.root / ".agent" / "cache" / "index.json"
         self._load_cache()
@@ -214,9 +215,10 @@ class CodeIndex:
 
     def refresh(self, force=False):
         with self._lock:
-            if not self.dirty and not force:
-                return self
             found = self._walk()
+            signature = tuple((rel, mtime, size) for rel, _path, mtime, size in found)
+            if not force and not self.dirty and getattr(self, "_walk_sig", None) == signature:
+                return self
             new_files = {}
             changed = False
             for rel, path, mtime, size in found:
@@ -246,6 +248,7 @@ class CodeIndex:
             self._resolve_imports()
             self._rebuild_derived()
             self.dirty = False
+            self._walk_sig = signature
             if changed or force or not self._cache_path.exists():
                 self._save_cache()
             return self
@@ -535,6 +538,167 @@ class CodeIndex:
                 "cycles": cycles,
             }
 
+    def architecture_profile(self):
+        """Deep project understanding: languages, frameworks, entry points,
+        execution flow, dependencies, and objective architectural problems."""
+        with self._lock:
+            self.refresh()
+            info = self.project_info()
+            langs = Counter(e["lang"] for e in self.files.values())
+            test_files = [r for r in sorted(self.files) if _is_test_path(r)]
+            cycles = self.find_cycles()
+
+            frameworks = []
+            dep_blobs = []
+            for name in ("package.json", "pyproject.toml", "requirements.txt", "setup.py",
+                         "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "Gemfile"):
+                p = self.root / name
+                if p.is_file():
+                    try:
+                        dep_blobs.append(p.read_text(encoding="utf-8", errors="replace").lower())
+                    except OSError:
+                        pass
+            for fw, marker in (
+                ("flask", "flask"), ("django", "django"), ("fastapi", "fastapi"),
+                ("starlette", "starlette"), ("tornado", "tornado"), ("pyramid", "pyramid"),
+                ("pytest", "pytest"), ("celery", "celery"), ("sqlalchemy", "sqlalchemy"),
+                ("react", "react"), ("vue", "vue"), ("angular", "@angular"),
+                ("svelte", "svelte"), ("next.js", "next"), ("express", "express"),
+                ("vite", "vite"), ("webpack", "webpack"), ("tailwind", "tailwindcss"),
+                ("electron", "electron"), ("spring", "spring-boot"), ("actix", "actix"),
+                ("gin", "gin-gonic"), ("pytorch", "torch"), ("tensorflow", "tensorflow"),
+                ("scikit-learn", "scikit-learn"), ("numpy", "numpy"),
+            ):
+                if any(marker in blob for blob in dep_blobs):
+                    frameworks.append(fw)
+
+            entry_points = []
+            for rel in sorted(self.files):
+                base = os.path.basename(rel)
+                lang = self.files[rel]["lang"]
+                if base in ("__main__.py", "main.py", "app.py", "server.py", "cli.py",
+                            "manage.py", "wsgi.py", "asgi.py", "index.js", "index.ts",
+                            "main.js", "main.ts", "main.go", "main.rs", "Program.cs"):
+                    entry_points.append(rel)
+                elif lang == "python" and not _is_test_path(rel):
+                    try:
+                        text = (self.root / rel).read_text(encoding="utf-8", errors="replace")
+                        if 'if __name__ == "__main__":' in text or "if __name__ == '__main__':" in text:
+                            entry_points.append(rel)
+                    except OSError:
+                        pass
+            entry_points = list(dict.fromkeys(entry_points))[:20]
+
+            hubs = sorted(
+                ((rel, len(self.dependents.get(rel, []))) for rel in self.files),
+                key=lambda item: (-item[1], item[0]),
+            )
+            top_hubs = [{"file": r, "dependents": c} for r, c in hubs[:8] if c > 0]
+
+            # Execution flow: entry points -> their direct dependencies (first wave)
+            flow = []
+            for ep in entry_points[:6]:
+                deps = self.files.get(ep, {}).get("deps", [])
+                if deps or len(self.dependents.get(ep, [])) > 0:
+                    flow.append({"entry": ep, "imports": deps[:8],
+                                 "dependents": self.dependents.get(ep, [])[:8]})
+
+            problems = []
+            for cycle in cycles:
+                problems.append({
+                    "kind": "circular_dependency", "severity": "warning",
+                    "detail": " -> ".join(cycle), "files": list(dict.fromkeys(cycle)),
+                })
+            for r, c in hubs[:5]:
+                if c >= 5:
+                    problems.append({
+                        "kind": "high_fanout_hub", "severity": "info",
+                        "detail": "%s is imported by %d modules" % (r, c), "files": [r],
+                    })
+            orphans = [
+                r for r in sorted(self.files)
+                if self.files[r]["lang"] in ("python", "javascript", "typescript", "go", "rust", "java")
+                and not self.files[r].get("deps") and not self.dependents.get(r)
+                and not _is_test_path(r) and r not in entry_points
+            ]
+            if orphans:
+                problems.append({
+                    "kind": "orphan_modules", "severity": "info",
+                    "detail": "%d module(s) have no local imports or dependents: %s"
+                              % (len(orphans), ", ".join(orphans[:6])),
+                    "files": orphans[:10],
+                })
+            large_files = [
+                (r, e.get("lines", 0)) for r, e in self.files.items()
+                if e.get("lines", 0) > 1000 and e["lang"] in ("python", "javascript", "typescript", "go", "rust", "java")
+            ]
+            for r, lines in sorted(large_files, key=lambda x: -x[1])[:5]:
+                problems.append({
+                    "kind": "large_module", "severity": "info",
+                    "detail": "%s has %d lines" % (r, lines), "files": [r],
+                })
+            if self.files and len(test_files) == 0:
+                problems.append({
+                    "kind": "no_tests", "severity": "warning",
+                    "detail": "No test files detected in the repository.", "files": [],
+                })
+
+            public_symbols = sum(
+                1 for e in self.files.values() for s in e["symbols"]
+                if s["kind"] in ("class", "def") and not s.get("scope")
+            )
+            return {
+                "project_type": info.get("type", "unknown"),
+                "languages": dict(langs.most_common()),
+                "frameworks": frameworks,
+                "scripts": info.get("scripts", []),
+                "dependencies": info.get("deps", []),
+                "entry_points": entry_points,
+                "execution_flow": flow,
+                "hubs": top_hubs,
+                "test_files": test_files[:50],
+                "test_count": len(test_files),
+                "public_symbols": public_symbols,
+                "cycles": cycles,
+                "problems": problems,
+                "files": len(self.files),
+            }
+
+    def knowledge_graph(self, max_nodes=180):
+        """Return a navigable file + symbol knowledge graph for visualization."""
+        with self._lock:
+            self.refresh()
+            rels = sorted(self.files, key=lambda r: (-len(self.dependents.get(r, [])), r))[:max_nodes]
+            nodes = []
+            for rel in rels:
+                e = self.files[rel]
+                top_syms = [s for s in e["symbols"] if s["kind"] in ("class", "def")][:12]
+                nodes.append({
+                    "id": rel, "label": os.path.basename(rel), "kind": "test" if _is_test_path(rel) else "file",
+                    "lang": e["lang"], "lines": e.get("lines", 0),
+                    "dependents": len(self.dependents.get(rel, [])),
+                    "symbols": [{"name": s["name"], "kind": s["kind"], "line": s["line"]} for s in top_syms],
+                })
+            allowed = set(rels)
+            edges = []
+            for rel in rels:
+                for dep in self.files[rel].get("deps", []):
+                    if dep in allowed:
+                        edges.append({"from": rel, "to": dep, "kind": "imports"})
+            for rel in rels:
+                for test in self.impact_of([rel], max_depth=1).get("affected_tests", []):
+                    if test in allowed and test != rel:
+                        edges.append({"from": test, "to": rel, "kind": "tests"})
+            # de-duplicate directed edges
+            seen = set()
+            unique = []
+            for edge in edges:
+                key = (edge["from"], edge["to"], edge["kind"])
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(edge)
+            return {"nodes": nodes, "edges": unique}
+
     # ---------- queries ----------
     def summary(self):
         with self._lock:
@@ -728,7 +892,7 @@ class CodeIndex:
             for rel, score, matched in scored:
                 entry = self.files.get(rel) or {}
                 syms = [
-                    ("%s%s" % (s.get("name", ""), s.get("signature", "")))
+                    ("%s%s" % (s.get("name", ""), s.get("sig") or s.get("signature") or ""))
                     for s in (entry.get("symbols") or [])[:6]
                     if s.get("name")
                 ]
@@ -741,8 +905,14 @@ class CodeIndex:
                     part += " symbols: " + ", ".join(syms)
                 if deps:
                     part += " | imports: " + ", ".join(deps)
+                if entry.get("doc"):
+                    part += " | doc: " + str(entry["doc"])[:100]
                 if used + len(part) + 1 > max_chars:
-                    break
+                    # Keep the best hit (possibly truncated) and skip oversized
+                    # later entries instead of discarding the whole context.
+                    if len(lines) == 1 and max_chars > len(lines[0]) + 20:
+                        lines.append(part[: max_chars - len(lines[0]) - 1])
+                    continue
                 lines.append(part)
                 used += len(part) + 1
         try:

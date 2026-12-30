@@ -115,11 +115,22 @@ Use `--host` and `--port` to change the address. The server listens on `127.0.0.
 ### Solo mode and Team mode
 
 - **Solo** runs one Developer agent loop with focused `relevant_context()`, then verification and self-repair (with live `plan` and `subtask_update` tracking).
-- **Team** runs an 11-role dependency-aware pipeline (**Architect**, **Planner**, **Developer**, **Frontend**, **Backend**, **Database**, **Debugger**, **Tester**, **Code Reviewer**, **Security**, **Optimizer**):
+- **Team** runs a 12-role dependency-aware pipeline (**Architect**, **Planner**, **Developer**, **Frontend**, **Backend**, **Database**, **DevOps**, **Debugger**, **Tester**, **Code Reviewer**, **Security**, **Optimizer**):
   1. **Architect** inspects the project and writes an implementation plan.
   2. For complex multi-domain tasks, **Planner** decomposes subtasks with file ownership and stages execute with `MessageBus` file reservations. Simple tasks stay lean with **Senior Developer** only.
   3. **Verification & Debugger** run syntax checks and tests, replanning (`replan_after_failure`) on failures.
   4. **Code Reviewer**, **Security**, and **Optimizer** review the changes in parallel.
+
+## v1.5.0 Highlights
+
+- **Autonomous Software Engineering Engine** (`execution_engine.py`): the `assist`, `verify`, `repair`, and `review` flows now run real bounded compile/build/targeted-test/smoke steps (approval-aware, output-capped) with automatic failure diagnosis (`missing_dependency`, `test_failure`, `syntax_error`, `import_error`, `api_error`, `config_error`, `missing_env`, `timeout`, `unknown`) and concrete repair plans.
+- **Architecture Intelligence** (`codebase.py`): `architecture_profile()`, `knowledge_graph()`, `impact_of()`, and walk-signature incremental refreshes understand project type, entry points, affected tests, and deployment hints.
+- **Intelligent model routing** (`model_router.py`): per-role model profiles with complexity scoring, private explicit fallback chains, local-only filtering, and `GET`/`POST /api/model/route`.
+- **Verified self-repair with rollback**: repairs are snapshot-bounded; if a repair fails again, the pre-repair content is restored automatically and the outcome is recorded as a failure memory.
+- **Engineering memory** (`memory.py`): first-class `decisions`, `bugs`, and `failures` buckets with redaction, search, and prompt injection via `project_context()`.
+- **Static review engine** (`review_engine.py`): deterministic AST/secret/JavaScript checks exposed via the `static_review` tool and `GET`/`POST /api/review`.
+- **Web Intelligence view**: architecture profile, knowledge graph, static review, execution evidence, failure history, and role-routing events in the workspace UI.
+- **Repeatable v1.5 benchmark**: `python3 -m tests.bench_v15` measures completion, test-pass, repair, recovery, rollback, indexing (250 files), review, execution-verify, and routing metrics.
 
 ## v1.4.1 Highlights
 

@@ -25,7 +25,10 @@ from agent_comm import (
 )
 from codebase import CodeIndex
 from engine import READ_ONLY_TOOL_NAMES, AgentLoop, Stats
+from execution_engine import ExecutionEngine
 from memory import Memory
+from model_router import route_for_agent
+from review_engine import format_findings, review_changes, summarize_findings
 
 EXIT_RX = re.compile(r"\[exit code (\d+)\]")
 
@@ -36,6 +39,7 @@ SPECIALIST_LABELS = {
     "frontend": "Frontend Developer",
     "backend": "Backend Developer",
     "database": "Database Engineer",
+    "devops": "DevOps Engineer",
     "debugger": "Debugger",
     "security": "Security",
     "optimizer": "Optimizer",
@@ -92,6 +96,15 @@ class Orchestrator:
             self.root, approver=self._approve, auto_approve=auto_approve,
             index=self.index, memory=self.memory, on_event=self._tool_event,
         )
+        # v1.5 execution/verification engine shares the same tool context,
+        # approvals, index, and memory as the agent loops.
+        self.execution_engine = ExecutionEngine(
+            self.root, ctx=self.tool_ctx, memory=self.memory, index=self.index,
+            on_event=self.emit,
+        )
+        self._route_cache = {}
+        self._active_analysis = None
+        self._last_static_findings = []
         self._log_lock = threading.Lock()
 
     def cancel(self):
@@ -148,16 +161,78 @@ class Orchestrator:
         return bool(self.approver(action, detail, destructive)) if self.approver else False
 
     # ---------- helpers ----------
+    def _route_for_role(self, role, task_hint=""):
+        cache = getattr(self, "_route_cache", None)
+        if cache is None:
+            cache = self._route_cache = {}
+        if role in cache:
+            return cache[role]
+        route = {
+            "provider": self.provider, "model": self.model, "base_url": self.base_url,
+            "fallback_chain": [], "complexity": "", "reason": "orchestrator default route",
+        }
+        try:
+            routed = route_for_agent(
+                role, provider=self.provider, model=self.model, base_url=self.base_url,
+                local_only=self.local_only,
+                task=task_hint or getattr(self, "_active_task_text", ""),
+                analysis=getattr(self, "_active_analysis", None),
+                settings=self.memory.settings,
+            )
+            if routed:
+                route = routed
+        except Exception:
+            pass
+        # Never silently fail over to a different provider family when the
+        # user explicitly selected a provider (unless they configured an
+        # explicit fallback or per-role model in settings).
+        settings = self.memory.settings or {}
+        explicit_fallback = bool(settings.get("fallback_provider"))
+        role_models = settings.get("role_models")
+        if isinstance(role_models, str) and role_models.strip().startswith("{"):
+            try:
+                import json as _json
+                parsed = _json.loads(role_models)
+                role_models = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                role_models = {}
+        elif not isinstance(role_models, dict):
+            role_models = {}
+        requested = str(getattr(self, "requested_provider", "") or "").lower()
+        if (not self.local_only and requested not in ("", "auto") and not explicit_fallback
+                and not (isinstance(role_models, dict) and role in role_models)):
+            route["fallback_chain"] = [
+                r for r in (route.get("fallback_chain") or [])
+                if r.get("provider") == route.get("provider")
+            ][:3]
+        if self.local_only:
+            route["fallback_chain"] = [
+                r for r in (route.get("fallback_chain") or []) if r.get("provider") == "ollama"
+            ][:3]
+        cache[role] = route
+        return route
+
     def _run_loop(self, role, task, total, logs, max_steps=None, tool_names=None,
-                  extra_system="", context_block="", label=None):
-        self.emit("agent_start", agent=role, label=label or role)
+                  extra_system="", context_block=None, label=None):
+        route = self._route_for_role(role, task_hint=task)
+        self.emit("agent_start", agent=role, label=label or role,
+                  provider=route.get("provider"), model=route.get("model"),
+                  complexity=route.get("complexity", ""))
+        self.emit("model_route", agent=role, label=label or role,
+                  provider=route.get("provider"), model=route.get("model"),
+                  base_url=route.get("base_url"),
+                  fallback_chain=route.get("fallback_chain") or [],
+                  complexity=route.get("complexity", ""), reason=route.get("reason", ""))
         loop = AgentLoop(
-            self.tool_ctx, self.provider, self.model, role=role,
+            self.tool_ctx, route.get("provider") or self.provider,
+            route.get("model") or self.model, role=role,
             max_steps=max_steps or self.max_steps, max_tokens=self.max_tokens,
             on_event=self.emit, stream=self.stream, extra_system=extra_system,
             tool_names=tool_names, label=label or role, cancel_event=self.cancel_event,
-            provider_options=self.provider_options, base_url=self.base_url,
+            provider_options=self.provider_options,
+            base_url=route.get("base_url") if route.get("provider") == "ollama" else self.base_url,
             local_only=self.local_only,
+            fallback_chain=route.get("fallback_chain") or [],
         )
         result = loop.run(task, context_block=context_block)
         total.merge(loop.stats)
@@ -165,6 +240,9 @@ class Orchestrator:
             "role": role, "label": label or role, "ok": result.get("ok", False),
             "text": result.get("text", ""), "reason": result.get("reason", ""),
             "stats": result.get("stats", {}),
+            "provider": getattr(loop, "used_provider", route.get("provider") or self.provider),
+            "model": getattr(loop, "used_model", route.get("model") or self.model),
+            "model_route": result.get("model_route") or route,
         }
         with self._log_lock:
             logs.append(entry)
@@ -212,27 +290,52 @@ class Orchestrator:
         return "\n".join(parts)
 
     # ---------- verification & advanced debugging ----------
+    def _supervisor_evaluate(self, execution, findings):
+        """Deterministic supervisor verdict over execution evidence + review."""
+        summary = summarize_findings(findings or [])
+        by_severity = summary.get("by_severity") or {}
+        reasons = []
+        executed = bool(execution.get("executed"))
+        if not execution.get("passed", True):
+            reasons.append("Execution verification failed (compile/build/tests).")
+        if by_severity.get("critical"):
+            reasons.append("%d critical static-review finding(s) must be fixed before delivery." % by_severity["critical"])
+        if by_severity.get("high"):
+            reasons.append("%d high-severity static-review finding(s) require attention." % by_severity["high"])
+        if not executed:
+            reasons.append("No executable verification ran (no compile/build/tests evidence).")
+        if by_severity.get("medium"):
+            reasons.append("%d medium-severity finding(s) recorded for review." % by_severity["medium"])
+        if not execution.get("passed", True) or by_severity.get("critical") or by_severity.get("high"):
+            status = "fail"
+        elif not executed or by_severity.get("medium") or by_severity.get("low"):
+            status = "warn"
+        else:
+            status = "pass"
+        if status == "pass" and not reasons:
+            reasons.append("Execution evidence passed and no blocking static findings were detected.")
+        return {
+            "status": status,
+            "passed": status == "pass",
+            "blocking": status == "fail",
+            "executed": executed,
+            "reasons": reasons,
+            "findings_summary": summary,
+            "verification": {
+                "passed": bool(execution.get("passed", True)),
+                "status": execution.get("status", ""),
+                "failed_steps": list(execution.get("failed_steps") or []),
+            },
+        }
+
     def verify(self):
-        """Compile changed files and run the detected test command."""
-        issues = []
-        for rel in self._changed_files():
-            path = self.root / rel
-            if path.is_file() and toolkit.language_of(rel):
-                out = toolkit.compile_code(self.tool_ctx, rel)
-                if out.startswith("Error:"):
-                    issues.append(out)
-        command = toolkit.detect_test_command(self.root)
-        ran = False
-        output = ""
-        if command and not self._is_cancelled():
-            output = toolkit.run_tests(self.tool_ctx)
-            denied = output.startswith("Error: command was not approved")
-            if not denied and not output.startswith("Error:"):
-                ran = True
-                code = exit_code(output)
-                if code not in (0, None):
-                    issues.append("Tests failed (exit code %s):\n%s" % (code, output[-3000:]))
-        diagnosis = parse_failure_context(issues, root=self.root, index=self.index) if issues else None
+        """Verify changed files with the v1.5 execution engine + static review.
+
+        Compatibility: the returned dict keeps the v1.4 keys (`ran`, `ok`,
+        `issues`, `repairs`, `command`, `output`, `test_found`, `changed`,
+        `affected_tests`, `diagnosis`) and adds structured v1.5 evidence
+        (`steps`, `executed`, `passed`, `static_review`, `supervisor`, ...).
+        """
         changed = self._changed_files()
         affected_tests = []
         if changed:
@@ -240,18 +343,102 @@ class Orchestrator:
                 affected_tests = list(self.index.impact_of(changed, max_depth=3).get("affected_tests") or [])[:12]
             except Exception:
                 affected_tests = []
+
+        execution = {"passed": True, "status": "passed", "executed": False, "steps": [],
+                     "failed_steps": [], "output": "", "diagnoses": []}
+        if not self._is_cancelled():
+            try:
+                execution = self.execution_engine.verify(
+                    changed=changed, test_files=affected_tests,
+                    run_build_if_available=True, run_smoke=False,
+                )
+            except Exception as exc:
+                execution = {"passed": False, "status": "error", "executed": False, "steps": [],
+                             "failed_steps": ["execution_engine"], "output": str(exc), "diagnoses": []}
+
+        steps = list(execution.get("steps") or [])
+        issues = []
+        ran = False
+        command = ""
+        test_command_detected = toolkit.detect_test_command(self.root)
+        for step in steps:
+            kind = step.get("kind") or "step"
+            status = step.get("status") or ""
+            step_output = str(step.get("output") or "")
+            if kind == "compile":
+                for item in step.get("results") or []:
+                    if not item.get("passed"):
+                        issues.append("%s: %s" % (item.get("file", "compile"), str(item.get("output") or "")[-2000:]))
+                continue
+            if kind in ("tests", "targeted_tests"):
+                if step.get("command"):
+                    command = step["command"]
+                if status == "denied":
+                    continue
+                if status not in ("skipped", ""):
+                    ran = True
+                if status in ("failed", "error", "timeout"):
+                    issues.append("Tests failed (exit code %s):\n%s" % (step.get("exit_code"), step_output[-3000:]))
+                continue
+            if status in ("failed", "error", "timeout"):
+                issues.append("%s failed (exit code %s):\n%s" % (kind, step.get("exit_code"), step_output[-3000:]))
+
+        findings = []
+        if changed and not self._is_cancelled():
+            try:
+                findings = review_changes(self.root, changed, index=self.index)
+            except Exception:
+                findings = []
+        self._last_static_findings = findings
+        summary = summarize_findings(findings)
+        by_severity = summary.get("by_severity") or {}
+        for finding in findings:
+            if finding.get("severity") in ("critical", "high"):
+                issues.append("Static review [%s/%s] %s:%s %s" % (
+                    finding.get("severity"), finding.get("category"), finding.get("file"),
+                    finding.get("line"), finding.get("message"),
+                ))
+
+        supervisor = self._supervisor_evaluate(execution, findings)
+        ok = bool(execution.get("passed", True)) and not by_severity.get("critical") and not by_severity.get("high")
+        if supervisor.get("status") == "fail":
+            ok = False
+        diagnosis = parse_failure_context(issues, root=self.root, index=self.index) if issues else None
         if diagnosis is not None and affected_tests:
-            extra = "Affected tests: " + ", ".join(affected_tests)
             diagnosis["affected_tests"] = affected_tests
+            extra = "Affected tests: " + ", ".join(affected_tests)
             diagnosis["brief"] = (diagnosis.get("brief", "") + ("\n" if diagnosis.get("brief") else "") + extra).strip()
+        if diagnosis is not None:
+            diagnosis["engine"] = list(execution.get("diagnoses") or [])
+            if execution.get("diagnoses"):
+                diagnosis["category"] = execution["diagnoses"][0].get("category", "")
+        build_command = ""
+        for step in steps:
+            if step.get("kind") == "build" and step.get("command"):
+                build_command = step["command"]
+        output = str(execution.get("output") or "")
         result = {
-            "ran": ran, "ok": not issues, "issues": issues, "repairs": 0,
+            "ran": ran, "ok": ok, "passed": ok, "issues": issues, "repairs": 0,
             "command": command if ran else "", "output": output[-4000:],
-            "test_found": bool(command), "changed": changed,
+            "full_output": output,
+            "test_found": bool(test_command_detected or affected_tests or command),
+            "test_command": command or test_command_detected,
+            "build_command": build_command,
+            "changed": changed,
             "affected_tests": affected_tests,
             "diagnosis": diagnosis,
+            "steps": steps,
+            "executed": bool(execution.get("executed")),
+            "status": execution.get("status", "passed" if ok else "failed"),
+            "static_review": findings,
+            "findings": findings,
+            "review_summary": summary,
+            "supervisor": supervisor,
+            "failure_history": self.execution_engine.failure_history(limit=5),
         }
         self.emit("verify", **result)
+        self.emit("static_review", findings=findings, summary=summary)
+        self.emit("supervisor", supervisor=supervisor)
         return result
 
     def _verify_repair(self, task, total, logs, task_plan=None):
@@ -264,6 +451,17 @@ class Orchestrator:
             problem = "\n\n".join(check["issues"])[:6000]
             diag = check.get("diagnosis") or parse_failure_context(check["issues"], root=self.root, index=self.index)
             diag_brief = diag.get("brief", "")
+            # v1.5 deterministic repair plan: root-cause category, strategy,
+            # and fixes that must not be repeated.
+            try:
+                repair_plan = self.execution_engine.plan_repair(
+                    problem, changed=self._changed_files(),
+                    max_attempts=max(1, self.max_repairs),
+                    command=check.get("command") or check.get("test_command") or "",
+                )
+            except Exception:
+                repair_plan = {}
+            strategy_text = repair_plan.get("strategy", "") if isinstance(repair_plan, dict) else ""
             if task_plan is not None:
                 updated = replan_after_failure(task_plan, "sub-verify", diag_brief or problem[:100], attempt=attempts)
                 task_plan.clear()
@@ -278,12 +476,22 @@ class Orchestrator:
                 severity="high", priority=9,
             )
             self.emit("phase", name="repair", attempt=attempts)
+            self.emit("repair_plan", attempt=attempts, plan=repair_plan)
+            # Snapshot the pre-repair state so an ineffective final repair can
+            # be rolled back without losing the pre-repair work.
+            pre_repair_snapshot = {}
+            try:
+                pre_repair_snapshot = self.execution_engine.snapshot_content(self._changed_files())
+            except Exception:
+                pre_repair_snapshot = {}
             prompt_parts = [
                 "The verification failed after the previous work on this task.",
                 "Original task:\n%s" % task,
             ]
             if diag_brief:
                 prompt_parts.append("Failure analysis:\n%s" % diag_brief)
+            if strategy_text:
+                prompt_parts.append("Repair strategy:\n%s" % strategy_text)
             if prior_attempts:
                 prompt_parts.append(
                     "Previous repair attempt(s) did not fully resolve the failure:\n%s\n"
@@ -301,7 +509,18 @@ class Orchestrator:
                 total, logs, label="debugger #%d" % attempts,
             )
             self._set_subtask(task_plan, "sub-repair-%d" % attempts, "completed" if dbg_result.get("ok") else "failed")
-            prior_attempts.append((dbg_result.get("text") or "no summary")[:240].replace("\n", " "))
+            fix_summary = (dbg_result.get("text") or "no summary")[:240].replace("\n", " ")
+            prior_attempts.append(fix_summary)
+            try:
+                self.execution_engine.record_repair_attempt(
+                    {"kind": "verification",
+                     "target": check.get("command") or (diag.get("primary_files") or ["verification"])[0],
+                     "excerpt": problem},
+                    fix_description=fix_summary,
+                    outcome="debugger ok=%s" % dbg_result.get("ok", False),
+                )
+            except Exception:
+                pass
             self.bus.send(
                 sender="debugger", recipient="architect", kind="handoff",
                 subject="Repair attempt %d completed" % attempts,
@@ -310,8 +529,17 @@ class Orchestrator:
                 severity="info", priority=7,
             )
             check = self.verify()
+            if not check["ok"] and attempts >= self.max_repairs and self.max_repairs > 0 and pre_repair_snapshot:
+                try:
+                    rollback = self.execution_engine.restore_content(pre_repair_snapshot)
+                except Exception as exc:
+                    rollback = {"passed": False, "results": [], "error": str(exc)}
+                check["rollback"] = rollback
+                check["rolled_back"] = bool(rollback.get("passed"))
+                self.emit("rollback", rollback=rollback, attempt=attempts)
         self._set_subtask(task_plan, "sub-verify", "completed" if check["ok"] else "failed")
         check["repairs"] = check.get("repairs", 0) + attempts
+        check["repair_attempts"] = list(prior_attempts)
         return check
 
     # ---------- solo ----------
@@ -520,11 +748,14 @@ class Orchestrator:
 
     def _run_reviews(self, task, plan, total, logs):
         context = self._change_context()
+        static_text = ""
+        if getattr(self, "_last_static_findings", None):
+            static_text = "\n\nDeterministic static review findings (evidence-based; severity-rated):\n%s" % format_findings(self._last_static_findings)
         base = (
-            "Task:\n%s\n\nArchitect plan (short):\n%s\n\nWork summary:\n%s\n\nProject snapshot:\n%s\n\n"
+            "Task:\n%s\n\nArchitect plan (short):\n%s\n\nWork summary:\n%s\n\nProject snapshot:\n%s%s\n\n"
             "You may use read-only tools to inspect files. Give a short list of concrete findings. "
             "If there are no real issues, say 'No issues found'."
-            % (task, (plan or "")[:1500], self._developer_summary(logs), context)
+            % (task, (plan or "")[:1500], self._developer_summary(logs), context, static_text)
         )
         roles = [("reviewer", "Code Reviewer"), ("security", "Security"), ("optimizer", "Optimizer")]
         results = []
@@ -588,11 +819,33 @@ class Orchestrator:
                 lines.append("- Tests were not run (not approved).")
             else:
                 lines.append("- No test runner was found, so tests were not run.")
+            if check.get("build_command"):
+                lines.append("- Build passed: `%s`" % check["build_command"])
+            if check.get("affected_tests"):
+                lines.append("- Affected tests considered: %s" % ", ".join(check["affected_tests"][:8]))
         else:
             lines.append("- Verification FAILED after %d repair attempt(s):" % self.max_repairs)
             for issue in check["issues"]:
                 lines.append("```\n%s\n```" % issue[-2000:])
+            if check.get("rolled_back"):
+                lines.append("- The final ineffective repair patch was rolled back to the pre-repair state.")
+        supervisor = (check or {}).get("supervisor") if check else None
+        if supervisor:
+            lines.append("- Supervisor: %s (%s)" % (
+                supervisor.get("status", ""), "; ".join(supervisor.get("reasons") or [])[:400],
+            ))
         lines.append("")
+        findings = (check or {}).get("findings") or (check or {}).get("static_review") or []
+        if findings:
+            lines.append("## Static review (deterministic)")
+            for finding in findings[:20]:
+                lines.append("- [%s/%s] %s:%s %s" % (
+                    finding.get("severity"), finding.get("category"), finding.get("file"),
+                    finding.get("line"), finding.get("message"),
+                ))
+                if finding.get("suggestion"):
+                    lines.append("  Fix: %s" % finding["suggestion"])
+            lines.append("")
         if reviews:
             lines.append("## Reviews")
             for review in reviews:
@@ -633,6 +886,9 @@ class Orchestrator:
             "task_plan": task_plan or {}, "tool_stats": self.tool_ctx.tool_stats(),
             "provider": self.provider, "model": self.model, "mode": self.mode,
             "execution": self.execution, "local_only": self.local_only,
+            "static_review": findings,
+            "supervisor": (check or {}).get("supervisor") if check else {},
+            "model_routes": dict(getattr(self, "_route_cache", {}) or {}),
         }
 
     # ---------- entry ----------
@@ -663,6 +919,9 @@ class Orchestrator:
                 )
         self._active_task_id = task_id
         self._active_task_text = task
+        self._active_analysis = None
+        self._route_cache = {}
+        self._last_static_findings = []
         self.cancel_event.clear()
         self.emit("task_start", task_id=task_id, task=task, mode=self.mode,
                   requested_mode=requested_mode, provider=self.provider, model=self.model,
@@ -703,6 +962,16 @@ class Orchestrator:
                 changed=report["changed"], mode=self.mode,
             )
             self.memory.save_conversation(task_id, self.tool_ctx_changelog(logs))
+            if report.get("status") != "completed":
+                check = report.get("verification") or {}
+                issues = check.get("issues") or []
+                if issues:
+                    attempts_text = "; ".join(check.get("repair_attempts") or [])[:500]
+                    self.execution_engine.record_failure(
+                        "task", task_id, "\n".join(issues)[:4000],
+                        attempted_fix=attempts_text,
+                        context=("task: %s" % task)[:500],
+                    )
         except Exception:
             pass
         self.emit("task_end", task_id=task_id, report=report)

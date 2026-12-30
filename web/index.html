@@ -41,7 +41,7 @@
       <button type="button" class="nav-item" data-view="pipeline" title="Agent Pipeline (2)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6.5" r="2.5"/><circle cx="18" cy="17.5" r="2.5"/><path d="M8.5 11l7-3.4M8.5 13l7 3.4"/></svg>
         <span class="nav-label">Agent Pipeline</span>
-        <span class="nav-badge" id="navAgentBadge">11</span>
+        <span class="nav-badge" id="navAgentBadge">12</span>
       </button>
       <button type="button" class="nav-item" data-view="code" title="Code Studio (3)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/></svg>
@@ -486,7 +486,7 @@
           <div class="page-head">
             <div>
               <h1>Code Intelligence &amp; Memory</h1>
-              <p>BM25 semantic code search, dependency architecture analysis, and persistent project notes.</p>
+              <p>BM25 code search, architecture intelligence, knowledge graph, deterministic review, execution verification, and persistent project memory.</p>
             </div>
             <button type="button" class="ghost small" id="refreshIndexBtn">Reindex</button>
           </div>
@@ -503,6 +503,34 @@
               <div class="card-head"><h2>Architecture &amp; Dependencies</h2></div>
               <div class="list-stack" id="archSummary"></div>
             </div>
+            <div class="surface-card">
+              <div class="card-head">
+                <h2>Knowledge Graph</h2>
+                <button type="button" class="ghost small" id="refreshGraphBtn">Refresh</button>
+              </div>
+              <div class="list-stack" id="graphResults"></div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head">
+                <h2>Static Review</h2>
+                <button type="button" class="ghost small" id="runReviewBtn">Review changes</button>
+              </div>
+              <div class="list-stack" id="reviewResults"></div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head">
+                <h2>Execution &amp; Tests</h2>
+                <button type="button" class="ghost small" id="runVerifyBtn">Verify changes</button>
+              </div>
+              <div class="list-stack" id="execResults"></div>
+            </div>
+            <div class="surface-card">
+              <div class="card-head">
+                <h2>Decisions, Bugs &amp; Failed Approaches</h2>
+                <button type="button" class="ghost small" id="refreshFailuresBtn">Refresh</button>
+              </div>
+              <div class="list-stack" id="failureList"></div>
+            </div>
             <div class="surface-card span-2">
               <div class="card-head">
                 <h2>Project Memory</h2>
@@ -512,6 +540,10 @@
                 <select class="field-select" id="memAction">
                   <option value="save">Note</option>
                   <option value="arch">Architecture</option>
+                  <option value="prefer">Preference</option>
+                  <option value="decision">Decision</option>
+                  <option value="bug">Known bug</option>
+                  <option value="failure">Failed approach</option>
                 </select>
                 <input class="field-input" id="memKey" placeholder="Key (e.g. conventions)" autocomplete="off">
                 <input class="field-input field-grow" id="memVal" placeholder="Value…" autocomplete="off">

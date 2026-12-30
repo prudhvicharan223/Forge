@@ -34,6 +34,7 @@ MAX_OUTPUT = 20000
 MAX_LINES = 2000
 MAX_GREP_HITS = 100
 MAX_SEARCH_BYTES = 2_000_000
+MAX_SUBPROCESS_BYTES = 2_000_000
 
 LANGUAGE_BY_EXT = {
     ".py": "python", ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
@@ -308,7 +309,7 @@ TOOLS = [
     },
     {
         "name": "memory",
-        "description": "Save or recall long-term project notes, architecture notes, and user preferences. Actions: save, recall, list, search, delete, prefer, arch.",
+        "description": "Save or recall project notes, architecture, preferences, decisions, known bugs, and failed approaches. Actions: save, recall, list, search, delete, prefer, arch, decision, bug, failure, engineering.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -339,6 +340,8 @@ class ToolContext:
         self._lock = threading.RLock()
         self._tool_stats = {}  # name -> {"calls": int, "errors": int, "ms": float}
         self._backup_session = time.strftime("%Y%m%d-%H%M%S")
+        self._file_owners = {}  # rel -> active agent owner token
+        self._local = threading.local()
 
     def emit(self, kind, **data):
         if self.on_event:
@@ -359,6 +362,64 @@ class ToolContext:
         with self._lock:
             return {k: dict(v, ms=round(v["ms"], 2)) for k, v in self._tool_stats.items()}
 
+    # ----- active-agent file reservations (parallel-write protection) -----
+    def _ensure_reservation_state(self):
+        if not hasattr(self, "_local"):
+            self._local = threading.local()
+        if not hasattr(self, "_file_owners"):
+            self._file_owners = {}
+        if not hasattr(self, "_lock"):
+            self._lock = threading.RLock()
+
+    def set_current_agent(self, owner):
+        self._ensure_reservation_state()
+        self._local.owner = str(owner or "")
+
+    def current_agent(self):
+        self._ensure_reservation_state()
+        return str(getattr(self._local, "owner", "") or "direct")
+
+    def _owner_key(self, rel):
+        return str(rel or "").replace("\\", "/").lstrip("./")
+
+    def acquire_file(self, rel, owner=None):
+        self._ensure_reservation_state()
+        owner = str(owner or self.current_agent())
+        key = self._owner_key(rel)
+        if not key:
+            return True
+        with self._lock:
+            current = self._file_owners.get(key)
+            if current is None or current == owner:
+                self._file_owners[key] = owner
+                return True
+            return False
+
+    def release_file(self, rel, owner=None):
+        self._ensure_reservation_state()
+        owner = str(owner or self.current_agent())
+        key = self._owner_key(rel)
+        with self._lock:
+            if self._file_owners.get(key) == owner:
+                self._file_owners.pop(key, None)
+
+    def release_files_for(self, owner):
+        self._ensure_reservation_state()
+        owner = str(owner or "")
+        with self._lock:
+            for key in [k for k, v in self._file_owners.items() if v == owner]:
+                self._file_owners.pop(key, None)
+
+    def file_owner(self, rel):
+        self._ensure_reservation_state()
+        with self._lock:
+            return self._file_owners.get(self._owner_key(rel))
+
+    def file_owners(self):
+        self._ensure_reservation_state()
+        with self._lock:
+            return dict(self._file_owners)
+
     def ask(self, action, detail, destructive=False):
         """Return True when the user allows the action."""
         if destructive:
@@ -370,6 +431,40 @@ class ToolContext:
         if self.approver is not None:
             return bool(self.approver(action, detail, False))
         return False
+
+
+def set_current_agent(ctx, owner):
+    """Mark the calling thread's active agent owner on a ToolContext."""
+    if isinstance(ctx, ToolContext):
+        ctx.set_current_agent(owner)
+
+
+def release_file_reservations(ctx, owner=None):
+    """Release all file reservations held by an agent owner (or current thread)."""
+    if isinstance(ctx, ToolContext):
+        ctx.release_files_for(owner if owner is not None else ctx.current_agent())
+
+
+def _reserve_file(ctx, rel):
+    """Acquire a file reservation; return an error string when another agent owns it."""
+    if not isinstance(ctx, ToolContext):
+        return None
+    if ctx.acquire_file(rel):
+        return None
+    owner = ctx.file_owner(rel) or "another agent"
+    return ("Error: %s is reserved by another active agent (%s). Do not edit it concurrently; "
+            "finish your own scope and report the conflict." % (rel, owner))
+
+
+def _redact_strong_secrets(text):
+    """Redact credential-shaped tokens from tool output sent to models/UI."""
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        from memory import SECRET_RX
+        return SECRET_RX.sub("[REDACTED]", text)
+    except Exception:
+        return text
 
 
 def _root(root):
@@ -455,6 +550,9 @@ def restore_backup(ctx, rel):
     )
     if not candidates:
         return "Error: no backup found for %s." % clean_rel
+    reserved = _reserve_file(ctx, clean_rel)
+    if reserved:
+        return reserved
     full.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(candidates[0], full)
     if isinstance(ctx, ToolContext):
@@ -664,6 +762,9 @@ def write_file(ctx, path, content):
     if full == ctx.root or full.is_dir():
         return "Error: path is a folder: %s" % path
     rel = _rel(ctx, full)
+    reserved = _reserve_file(ctx, rel)
+    if reserved:
+        return reserved
     if full.exists() and isinstance(ctx, ToolContext) and rel not in ctx.read_files:
         return "Error: %s already exists. Read it before you write to it, or use edit_file." % rel
     error = check_syntax_content(full, content)
@@ -694,6 +795,9 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False):
         return "Error: file does not exist: %s" % path
     if old_string == "":
         return "Error: old_string must not be empty."
+    reserved = _reserve_file(ctx, rel)
+    if reserved:
+        return reserved
     if isinstance(ctx, ToolContext) and rel not in ctx.read_files:
         return "Error: read %s before you edit it." % rel
     try:
@@ -731,7 +835,12 @@ def delete_file(ctx, path):
         return "Error: refusing to delete the repo root."
     if not full.is_file():
         return "Error: file does not exist: %s" % path
+    reserved = _reserve_file(ctx, rel)
+    if reserved:
+        return reserved
     if not ctx.ask("delete_file", "Delete %s?" % rel, destructive=True):
+        if isinstance(ctx, ToolContext):
+            ctx.release_file(rel)
         return "Error: user denied deleting %s. Ask the user how to continue." % rel
     try:
         _backup(ctx, full)
@@ -758,7 +867,16 @@ def move_file(ctx, source, target):
         return "Error: cannot move a folder into itself: %s -> %s" % (source, target)
     if dst.exists():
         return "Error: target already exists: %s" % target
-    if not ctx.ask("move_file", "Move %s to %s?" % (_rel(ctx, src), _rel(ctx, dst)), destructive=False):
+    src_rel, dst_rel = _rel(ctx, src), _rel(ctx, dst)
+    reserved = _reserve_file(ctx, src_rel) or _reserve_file(ctx, dst_rel)
+    if reserved:
+        if isinstance(ctx, ToolContext):
+            ctx.release_file(src_rel)
+        return reserved
+    if not ctx.ask("move_file", "Move %s to %s?" % (src_rel, dst_rel), destructive=False):
+        if isinstance(ctx, ToolContext):
+            ctx.release_file(src_rel)
+            ctx.release_file(dst_rel)
         return "Error: user denied the move. Ask the user how to continue."
     try:
         _backup(ctx, src) if src.is_file() else None
@@ -780,8 +898,28 @@ def is_destructive(command):
     return bool(DESTRUCTIVE_RX.search(command or ""))
 
 
+def _kill_process(proc):
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _run_subprocess(cmd, cwd, timeout=120, shell=False):
-    """Run a subprocess with clean process-group termination on timeout."""
+    """Run a subprocess with timeout, clean termination, and bounded output capture.
+
+    Stdout/stderr are drained concurrently in bounded chunks. If either stream
+    exceeds MAX_SUBPROCESS_BYTES the process is stopped and a truncation marker
+    is appended, preventing runaway commands from exhausting Forge's memory.
+    """
     timeout = max(1, int(timeout))
     kwargs = {
         "cwd": str(cwd),
@@ -789,26 +927,74 @@ def _run_subprocess(cmd, cwd, timeout=120, shell=False):
         "stderr": subprocess.PIPE,
         "text": True,
         "shell": shell,
+        "bufsize": 8192,
     }
     if os.name != "nt":
         kwargs["start_new_session"] = True
     proc = subprocess.Popen(cmd, **kwargs)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if os.name != "nt":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-        else:
-            proc.kill()
+    chunks = {0: [], 1: []}
+    sizes = {0: 0, 1: 0}
+    overflow = threading.Event()
+
+    def reader(stream, idx):
         try:
-            proc.communicate(timeout=5)
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                remaining = MAX_SUBPROCESS_BYTES - sizes[idx]
+                if remaining <= 0:
+                    overflow.set()
+                    _kill_process(proc)
+                    break
+                if len(chunk) > remaining:
+                    chunks[idx].append(chunk[:remaining])
+                    sizes[idx] += remaining
+                    overflow.set()
+                    _kill_process(proc)
+                    break
+                chunks[idx].append(chunk)
+                sizes[idx] += len(chunk)
+                if sizes[idx] >= MAX_SUBPROCESS_BYTES:
+                    overflow.set()
+                    _kill_process(proc)
+                    break
+        except (OSError, ValueError):
+            pass
+
+    threads = [
+        threading.Thread(target=reader, args=(proc.stdout, 0), daemon=True),
+        threading.Thread(target=reader, args=(proc.stderr, 1), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process(proc)
+        try:
+            proc.wait(timeout=5)
         except Exception:
             pass
-        raise
-    return proc.returncode, stdout or "", stderr or ""
+        for thread in threads:
+            thread.join(timeout=1)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    for thread in threads:
+        thread.join(timeout=2)
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            stream.close()
+        except Exception:
+            pass
+    stdout = "".join(chunks[0])
+    stderr = "".join(chunks[1])
+    if overflow.is_set():
+        marker = "\n... [subprocess output truncated at %d bytes per stream; process stopped] ...\n" % MAX_SUBPROCESS_BYTES
+        if stdout:
+            stdout += marker
+        else:
+            stderr += marker
+    return proc.returncode, stdout, stderr
 
 
 def run_command(ctx, command, timeout=120, approval_extra=None):
@@ -850,6 +1036,153 @@ def python_command():
     return "python3" if shutil.which("python3") else "python"
 
 
+def _is_py_test_rel(rel):
+    name = str(rel or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _project_manifest_text(root):
+    parts = []
+    for name in ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "setup.py",
+                 "setup.cfg", "tox.ini", "pytest.ini", "Pipfile"):
+        path = Path(root) / name
+        if path.is_file():
+            try:
+                parts.append(path.read_text(encoding="utf-8", errors="replace")[:50000])
+            except OSError:
+                pass
+    return "\n".join(parts)
+
+
+def _uses_pytest(root):
+    root = Path(root)
+    if (root / "pytest.ini").is_file():
+        return True
+    text = _project_manifest_text(root).lower()
+    return "pytest" in text or "[tool.pytest" in text
+
+
+def detect_build_command(root):
+    """Return a bounded project build command when one is unambiguously declared."""
+    root = Path(root)
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            scripts = json.loads(pkg.read_text(encoding="utf-8")).get("scripts") or {}
+            if scripts.get("build"):
+                return "npm run build --silent"
+        except (OSError, ValueError):
+            pass
+    if (root / "Cargo.toml").is_file() and shutil.which("cargo"):
+        return "cargo build"
+    if (root / "go.mod").is_file() and shutil.which("go"):
+        return "go build ./..."
+    makefile = root / "Makefile"
+    if makefile.is_file() and shutil.which("make"):
+        try:
+            text = makefile.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"(?m)^build\s*:", text):
+                return "make build"
+        except OSError:
+            pass
+    return ""
+
+
+def targeted_test_commands(root, test_files):
+    """Build targeted test commands for affected Python test files."""
+    root = Path(root).resolve()
+    rels = []
+    for raw in test_files or []:
+        rel = str(raw or "").replace("\\", "/").lstrip("./")
+        if not rel or not _is_py_test_rel(rel):
+            continue
+        full = (root / rel).resolve()
+        try:
+            full.relative_to(root)
+        except ValueError:
+            continue
+        if full.is_file() and rel not in rels:
+            rels.append(rel)
+    if not rels:
+        return []
+    if _uses_pytest(root):
+        return ["%s -m pytest -q %s" % (python_command(), " ".join(shlex.quote(r) for r in rels))]
+    commands = []
+    for rel in rels:
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else "."
+        pattern = rel.rsplit("/", 1)[-1]
+        commands.append(
+            "%s -m unittest discover -s %s -p %s" % (
+                python_command(), shlex.quote(parent or "."), shlex.quote(pattern)
+            )
+        )
+    return commands
+
+
+LONG_RUNNING_MARKERS = (
+    "serve_forever", "app.run(", ".run(", "uvicorn.run", "flask",
+    "createserver", "create_server", "mainloop", "runserver",
+    "listenandserve", "http.listen", ".listen(", "serve(",
+)
+
+
+def detect_smoke_command(root, changed=None):
+    """Return (command, reason) for a bounded entrypoint smoke run.
+
+    Long-running servers are deliberately skipped: Forge must not turn a
+    verification step into an unbounded background process. Python files are
+    only treated as entrypoints when named like one or guarded by
+    ``if __name__ == "__main__"``.
+    """
+    root = Path(root).resolve()
+    candidates = []
+    for raw in changed or []:
+        rel = str(raw or "").replace("\\", "/").lstrip("./")
+        if rel and rel not in candidates:
+            candidates.append(rel)
+    for rel in ("main.py", "app.py", "server.py", "cli.py", "__main__.py", "manage.py",
+                "src/main.py", "src/app.py", "main.js", "index.js", "src/index.js", "server.js"):
+        if rel not in candidates:
+            candidates.append(rel)
+    entry_names = {"main.py", "app.py", "server.py", "cli.py", "__main__.py", "manage.py",
+                   "main.js", "index.js", "server.js", "app.js"}
+    skipped = []
+    for rel in candidates:
+        if _is_py_test_rel(rel) or rel.endswith((".json", ".md", ".txt", ".toml", ".yaml", ".yml", ".cfg")):
+            continue
+        full = root / rel
+        if not full.is_file():
+            continue
+        try:
+            if full.stat().st_size > 250000:
+                continue
+            raw = full.read_bytes()[:200000]
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        low = text.lower()
+        if any(marker in low for marker in LONG_RUNNING_MARKERS):
+            skipped.append(rel)
+            continue
+        suffix = full.suffix.lower()
+        name = full.name.lower()
+        if suffix == ".py":
+            if name not in entry_names and '__name__ == "__main__"' not in text and "__name__ == '__main__'" not in text:
+                continue
+            return "%s %s" % (python_command(), shlex.quote(rel)), "bounded Python entrypoint"
+        if suffix == ".js":
+            if name not in entry_names:
+                continue
+            if shutil.which("node"):
+                return "node %s" % shlex.quote(rel), "bounded Node entrypoint"
+            skipped.append(rel)
+    if skipped:
+        return "", "long-running or unavailable entrypoint skipped: %s" % ", ".join(skipped[:3])
+    return "", "no bounded entrypoint found"
+
+
 def detect_test_command(root):
     root = Path(root)
     pkg = root / "package.json"
@@ -873,6 +1206,8 @@ def detect_test_command(root):
         return "make test"
     py_tests = [p for p in root.rglob("test_*.py") if ".agent" not in p.parts] if _is_relative(root) else []
     if py_tests:
+        if _uses_pytest(root):
+            return "%s -m pytest -q" % python_command()
         return "%s -m unittest discover -s . -p 'test_*.py'" % python_command()
     return ""
 
@@ -1164,6 +1499,33 @@ def change_impact(ctx, path, max_depth=4):
     return "\n".join(lines)
 
 
+def static_review(ctx, paths=None):
+    """Deterministic static review of changed files or explicit paths."""
+    clean = []
+    if paths:
+        for raw in paths:
+            try:
+                full = _safe_path(ctx, str(raw))
+            except Exception:
+                continue
+            if full.is_file():
+                rel = _rel(ctx, full)
+                if rel not in clean:
+                    clean.append(rel)
+    elif isinstance(ctx, ToolContext):
+        with ctx._lock:
+            clean = sorted(ctx.changed)
+    if not clean:
+        return "Error: no files to review. Pass paths or change a file first."
+    try:
+        from review_engine import format_findings, review_changes
+    except Exception as exc:
+        return "Error: static review unavailable: %s" % exc
+    index = ctx.index if isinstance(ctx, ToolContext) else None
+    findings = review_changes(ctx.root, clean, index=index)
+    return format_findings(findings)
+
+
 def run_memory(ctx, action, key=None, value=None):
     if ctx.memory is None:
         return "Error: memory is not available in this session."
@@ -1204,7 +1566,19 @@ def run_memory(ctx, action, key=None, value=None):
             return found if found is not None else "No architecture note named '%s'." % key
         ctx.memory.set_architecture(key, value)
         return "Saved architecture note '%s'." % key
-    return "Error: memory action must be save, recall, list, search, delete, prefer, or arch."
+    if action in ("decision", "bug", "failure"):
+        bucket = {"decision": "decisions", "bug": "bugs", "failure": "failures"}[action]
+        if not key:
+            return ctx.memory.engineering_memory_text(bucket=bucket) or "(no %s recorded)" % bucket
+        if value is None:
+            found = ctx.memory.get_engineering(bucket, key)
+            return found if found is not None else "No %s entry named '%s'." % (action, key)
+        ctx.memory.set_engineering(bucket, key, value)
+        return "Saved %s '%s'." % (action, key)
+    if action == "engineering":
+        return ctx.memory.engineering_memory_text(query=key) or "(no engineering memory)"
+    return ("Error: memory action must be save, recall, list, search, delete, prefer, arch, "
+            "decision, bug, failure, or engineering.")
 
 
 def _req_str(args, key, allow_empty=False):
@@ -1291,6 +1665,11 @@ def execute(name, args, ctx):
             output = outline(ctx, args.get("path"))
         elif name == "change_impact":
             output = change_impact(ctx, _req_str(args, "path"), _opt_int(args, "max_depth", 4, 1, 10))
+        elif name == "static_review":
+            paths = args.get("paths")
+            if paths is not None and not isinstance(paths, list):
+                raise ValueError("argument 'paths' must be an array of strings.")
+            output = static_review(ctx, paths)
         elif name == "fetch_url":
             output = fetch_url(_req_str(args, "url"), args.get("query"))
         elif name == "memory":

@@ -50,6 +50,7 @@ STOP_WORDS = {
 MAX_TASKS = 80
 MAX_CONVERSATIONS = 25
 MAX_NOTES = 120
+MAX_ENGINEERING_ENTRIES = 80
 MAX_MEMORY_BYTES = 512_000
 
 
@@ -123,6 +124,7 @@ class Memory:
         self._lock = threading.RLock()
         self.data = {
             "notes": {}, "architecture": {}, "preferences": {},
+            "decisions": {}, "bugs": {}, "failures": {},
             "tasks": [], "conversations": [], "created": time.time(),
         }
         self.settings = {
@@ -139,6 +141,12 @@ class Memory:
             "ollama_parallel": 1,
             "ollama_tool_mode": "auto",
             "local_only": False,
+            # v1.5 intelligent model routing (optional; empty = router defaults)
+            "fallback_provider": "",
+            "fallback_model": "",
+            "fallback_base_url": "",
+            "allow_local_fallback": False,
+            "role_models": "",  # JSON object string: {"reviewer": {"provider": "...", "model": "..."}}
         }
         self._load()
 
@@ -150,7 +158,7 @@ class Memory:
                     for key in self.data:
                         if key in loaded:
                             self.data[key] = loaded[key]
-                for dict_key in ("notes", "architecture", "preferences"):
+                for dict_key in ("notes", "architecture", "preferences", "decisions", "bugs", "failures"):
                     if not isinstance(self.data.get(dict_key), dict):
                         self.data[dict_key] = {}
                 for list_key in ("tasks", "conversations"):
@@ -174,6 +182,14 @@ class Memory:
             keys = sorted(self.data["notes"].keys())[-MAX_NOTES:]
             self.data["notes"] = {k: self.data["notes"][k] for k in keys}
 
+        for bucket in ("decisions", "bugs", "failures"):
+            entries = self.data.get(bucket) or {}
+            if len(entries) > MAX_ENGINEERING_ENTRIES:
+                keys = sorted(entries.keys())[-MAX_ENGINEERING_ENTRIES:]
+                self.data[bucket] = {k: entries[k] for k in keys}
+            else:
+                self.data[bucket] = entries
+
         # Cap lists
         self.data["tasks"] = self.data["tasks"][-MAX_TASKS:]
         self.data["conversations"] = self.data["conversations"][-MAX_CONVERSATIONS:]
@@ -192,6 +208,11 @@ class Memory:
             self.data["notes"] = {redact(str(k)): redact(str(v))[:4000] for k, v in self.data["notes"].items()}
             self.data["architecture"] = {redact(str(k)): redact(str(v))[:4000] for k, v in self.data["architecture"].items()}
             self.data["preferences"] = {redact(str(k)): redact(str(v))[:1000] for k, v in self.data["preferences"].items()}
+            for bucket in ("decisions", "bugs", "failures"):
+                self.data[bucket] = {
+                    redact(str(k)): redact(str(v))[:4000]
+                    for k, v in (self.data.get(bucket) or {}).items()
+                }
             self._compact_locked()
             _atomic_write_json(self.path, self.data)
 
@@ -270,6 +291,22 @@ class Memory:
                 return dict(arch)
             return arch.get(str(key))
 
+    def delete_architecture(self, key):
+        with self._lock:
+            removed = (self.data.get("architecture") or {}).pop(str(key), None)
+            if removed is not None:
+                self.save()
+                return True
+            return False
+
+    def delete_preference(self, key):
+        with self._lock:
+            removed = (self.data.get("preferences") or {}).pop(str(key), None)
+            if removed is not None:
+                self.save()
+                return True
+            return False
+
     def architecture_text(self):
         with self._lock:
             arch = self.data.get("architecture") or {}
@@ -291,6 +328,95 @@ class Memory:
             prefs = self.data.get("preferences") or {}
             return "\n".join("- %s: %s" % (k, v) for k, v in sorted(prefs.items()))
 
+    # ---------- engineering memory: decisions, bugs, failures ----------
+    ENGINEERING_BUCKETS = ("decisions", "bugs", "failures")
+
+    def _engineering_bucket(self, bucket):
+        name = str(bucket or "").strip().lower()
+        aliases = {
+            "decision": "decisions", "decisions": "decisions",
+            "bug": "bugs", "bugs": "bugs", "known_bug": "bugs", "known-bug": "bugs",
+            "failure": "failures", "failures": "failures", "failed": "failures",
+            "failed_approach": "failures", "failed-approach": "failures",
+        }
+        if name not in aliases:
+            raise ValueError("Engineering bucket must be decisions, bugs, or failures.")
+        return aliases[name]
+
+    def set_engineering(self, bucket, key, value):
+        bucket = self._engineering_bucket(bucket)
+        with self._lock:
+            clean_key = redact(str(key)).strip()
+            if not clean_key:
+                return False
+            self.data[bucket][clean_key] = redact(str(value))[:4000]
+            self.save()
+            return True
+
+    def get_engineering(self, bucket, key):
+        bucket = self._engineering_bucket(bucket)
+        with self._lock:
+            return (self.data.get(bucket) or {}).get(str(key))
+
+    def delete_engineering(self, bucket, key):
+        bucket = self._engineering_bucket(bucket)
+        with self._lock:
+            removed = (self.data.get(bucket) or {}).pop(str(key), None)
+            if removed is not None:
+                self.save()
+                return True
+            return False
+
+    def engineering_entries(self, bucket=None):
+        with self._lock:
+            if bucket:
+                name = self._engineering_bucket(bucket)
+                return name, dict(self.data.get(name) or {})
+            return None, {
+                name: dict(self.data.get(name) or {}) for name in self.ENGINEERING_BUCKETS
+            }
+
+    def search_engineering(self, query, limit=8):
+        """Return [(bucket, key, value, score)] ranked by token relevance."""
+        q_tokens = _tokenize(query)
+        if not q_tokens:
+            return []
+        scored = []
+        with self._lock:
+            for bucket in self.ENGINEERING_BUCKETS:
+                for k, v in (self.data.get(bucket) or {}).items():
+                    sim = _similarity(q_tokens, _tokenize(k + " " + v))
+                    if sim > 0:
+                        scored.append((bucket, k, v, sim))
+        scored.sort(key=lambda item: -item[3])
+        return scored[:limit]
+
+    def engineering_memory_text(self, bucket=None, query=None, limit=6, max_chars=1400):
+        blocks = []
+        if query:
+            hits = self.search_engineering(query, limit=limit)
+            if hits:
+                for b, k, v, _score in hits:
+                    blocks.append("%s/%s: %s" % (b, k, v[:500]))
+            elif not bucket:
+                return ""
+        if bucket:
+            name = self._engineering_bucket(bucket)
+            with self._lock:
+                entries = dict(self.data.get(name) or {})
+            if not entries:
+                return ""
+            items = sorted(entries.items())[-max(1, int(limit or 6)):]
+            blocks.extend("%s/%s: %s" % (name, k, v[:500]) for k, v in items)
+        elif not blocks:
+            with self._lock:
+                for name in self.ENGINEERING_BUCKETS:
+                    entries = self.data.get(name) or {}
+                    for k, v in sorted(entries.items())[-3:]:
+                        blocks.append("%s/%s: %s" % (name, k, v[:400]))
+        text = "\n".join(blocks)
+        return text[:max_chars] if max_chars and len(text) > max_chars else text
+
     # ---------- tasks & solution retrieval ----------
     def add_task(self, task_id, prompt, status, summary="", stats=None, agents=None, changed=None, mode=None):
         with self._lock:
@@ -302,7 +428,7 @@ class Memory:
                 tasks[-1]["time"] = time.time()
                 tasks[-1]["id"] = task_id
                 if stats:
-                    tasks[-1]["stats"] = stats
+                    tasks[-1]["stats"] = redact_deep(stats)
                 self.save()
                 return
             record = {
@@ -310,9 +436,9 @@ class Memory:
                 "prompt": clean_prompt,
                 "status": status,
                 "summary": clean_summary,
-                "stats": stats or {},
-                "agents": list(agents or []),
-                "changed": list(changed or [])[:50],
+                "stats": redact_deep(stats or {}),
+                "agents": [redact(str(a)) for a in list(agents or [])],
+                "changed": [redact(str(c)) for c in list(changed or [])][:50],
                 "mode": mode or "",
                 "time": time.time(),
             }
@@ -465,6 +591,9 @@ class Memory:
                 "notes": len(self.data.get("notes") or {}),
                 "architecture": len(self.data.get("architecture") or {}),
                 "preferences": len(self.data.get("preferences") or {}),
+                "decisions": len(self.data.get("decisions") or {}),
+                "bugs": len(self.data.get("bugs") or {}),
+                "failures": len(self.data.get("failures") or {}),
                 "tasks": len(self.data.get("tasks") or {}),
                 "conversations": len(self.data.get("conversations") or {}),
                 "size_bytes": size_bytes,
@@ -484,6 +613,9 @@ class Memory:
         arch = self.architecture_text()
         if arch:
             parts.append("Architecture notes:\n" + arch[:600])
+        engineering = self.engineering_memory_text(query=query, limit=5, max_chars=900) if query else ""
+        if engineering:
+            parts.append("Relevant engineering memory (decisions, known bugs, failed approaches):\n" + engineering)
         with self._lock:
             notes = dict(self.data.get("notes") or {})
         if notes:

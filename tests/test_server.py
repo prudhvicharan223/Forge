@@ -125,7 +125,10 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 400)
 
     def test_search_and_tasks_endpoints(self):
-        self.assertIn("greet.py", self.get("/api/search?q=greet")["results"])
+        search = self.get("/api/search?q=greet")
+        self.assertIsInstance(search["results"], list)
+        self.assertEqual(search["results"][0]["path"], "greet.py")
+        self.assertIn("greet.py", search["text"])
         tasks = self.get("/api/tasks")
         self.assertIn("tasks", tasks)
 
